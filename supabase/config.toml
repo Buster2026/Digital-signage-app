@@ -1,0 +1,8 @@
+[functions.pair-request]
+verify_jwt = false
+
+[functions.device-content]
+verify_jwt = false
+
+[functions.approve-device]
+verify_jwt = false
