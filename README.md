@@ -1,6 +1,6 @@
 # LumaScreen
 
-LumaScreen is a cloud-backed digital signage dashboard and browser player. The Mac dashboard is an installable web app; TVs and other screens use the `/player` browser link. Clerk authenticates dashboard users, while Supabase stores uploaded media, playlists, and paired-screen state, so closing the dashboard does not stop a published screen.
+LumaScreen is a cloud-backed digital signage dashboard and browser player. The dashboard is an installable web app; TVs and other screens use the `/player` browser link. Supabase Auth handles account creation and sign-in, while Supabase stores uploaded media, playlists, and paired-screen state, so closing the dashboard does not stop a published screen.
 
 ## What is included
 
@@ -15,7 +15,7 @@ LumaScreen is a cloud-backed digital signage dashboard and browser player. The M
 ## Requirements
 
 - Node.js 22 or newer and npm.
-- A Clerk application and a Supabase project connected through Clerk's third-party authentication integration.
+- A Supabase project with Supabase Auth enabled.
 - A GitHub repository connected to Vercel (or another static web host with SPA rewrites).
 - A TV or player device with a modern browser.
 
@@ -26,7 +26,7 @@ npm install
 cp .env.example .env.local
 ```
 
-Set the Supabase URL, public anon key, and Clerk publishable key in `.env.local` to enable cloud mode. Without all three, the app opens in local demo mode. Never put a Supabase `service_role` key or Clerk secret key in a `VITE_` variable or in browser code.
+Set the Supabase URL and public anon key in `.env.local` to enable cloud mode. Without both, the app opens in local demo mode. Never put a Supabase `service_role` key in a `VITE_` variable or in browser code.
 
 ```sh
 npm run dev
@@ -39,6 +39,7 @@ npm run dev
    - [`supabase/migrations/20261208000000_initial.sql`](./supabase/migrations/20261208000000_initial.sql)
    - [`supabase/migrations/20261208010000_locations_and_templates.sql`](./supabase/migrations/20261208010000_locations_and_templates.sql)
    - [`supabase/migrations/20261208020000_clerk_auth.sql`](./supabase/migrations/20261208020000_clerk_auth.sql)
+   - [`supabase/migrations/20261219000000_supabase_auth.sql`](./supabase/migrations/20261219000000_supabase_auth.sql)
 3. Install and authenticate the Supabase CLI, then link this folder to the project:
 
    ```sh
@@ -46,8 +47,8 @@ npm run dev
    npx supabase link --project-ref YOUR_PROJECT_REF
    ```
 
-4. In the Clerk Dashboard, activate the Supabase integration and copy the Clerk domain. In Supabase, add Clerk under **Authentication → Sign In / Providers → Third-Party Auth** using that domain. Use Clerk's Supabase setup flow so authenticated session tokens include the `authenticated` role claim. The database policies use the Clerk `sub` claim as the owner ID.
-5. Deploy the Edge Functions. `pair-request` and `device-content` are called by unauthenticated TV browsers and validate their pairing codes or device tokens. `approve-device` has gateway JWT verification disabled because it forwards the Clerk token to a protected Supabase RPC; that RPC is only executable by authenticated users and performs the pairing update.
+4. In **Authentication → Sign In / Providers**, enable email/password sign-in and allow new users to sign up. Keep email confirmation enabled. In **Authentication → URL Configuration**, set the Site URL to your production app URL and allow that URL plus `http://localhost:5173` for confirmation redirects. Supabase's default email service only sends to project team members and is limited to 2 messages per hour; configure custom SMTP before opening email-confirmed sign-up to the public.
+5. Deploy the Edge Functions. `pair-request` and `device-content` are called by TV browsers and validate their pairing codes or device tokens. `approve-device` has gateway JWT verification disabled because it forwards the Supabase Auth token to a protected RPC; that RPC is only executable by authenticated users and performs the pairing update.
 
    ```sh
    npx supabase functions deploy pair-request --no-verify-jwt
@@ -55,21 +56,20 @@ npm run dev
    npx supabase functions deploy device-content --no-verify-jwt
    ```
 
-6. In Clerk, add your local and production app domains to the allowed origins/redirect URLs, then put the project's **Project URL**, **anon/public key**, and Clerk **publishable key** in `.env.local`:
+6. Put the project's **Project URL** and **anon/public key** in `.env.local`. After the cutover, remove the old Clerk provider under **Authentication → Third-Party Auth**:
 
    ```dotenv
    VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
    VITE_SUPABASE_ANON_KEY=YOUR_SUPABASE_PUBLIC_ANON_KEY
-   VITE_CLERK_PUBLISHABLE_KEY=pk_test_YOUR_CLERK_PUBLISHABLE_KEY
    ```
 
-The migrations convert owner IDs to Clerk's text user IDs and update database/storage policies to compare against the verified Clerk `sub` claim. Existing Supabase Auth UUID-owned rows are not mapped to Clerk accounts and will be inaccessible under Clerk sign-in; back up any data you want to retain before migrating. The public `signage-media` bucket is viewable by paired screens, while uploads and mutations remain owner-scoped.
+The historical Clerk migration converts owner IDs to text. The Supabase Auth migration keeps those values intact and scopes new data to the signed-in Supabase user ID. Clerk accounts are not automatically transferred, and existing Clerk-owned rows remain stored under their old IDs until explicitly mapped. The public `signage-media` bucket is viewable by paired screens, while uploads and mutations remain owner-scoped.
 
 ## Deploy from GitHub
 
 1. Push this repository to GitHub and import it into Vercel. The Vercel project uses the repository root and the default Vite build command (`npm run build`) and output directory (`dist`); [`vercel.json`](./vercel.json) provides SPA routing for `/player`.
-2. Add `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and `VITE_CLERK_PUBLISHABLE_KEY` as Vercel environment variables for Preview and Production, then redeploy.
-3. Add the deployed domain to Clerk's allowed origins and redirect URLs.
+2. Add `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` as Vercel environment variables for Preview and Production, then redeploy. Remove the old `VITE_CLERK_PUBLISHABLE_KEY` variable.
+3. Set the Supabase Auth Site URL to your Vercel production URL and add it to the allowed redirect URLs.
 4. Open the production URL on the Mac and sign in. In Chrome, choose **Install LumaScreen** from the browser menu; in Safari, use **File → Add to Dock**.
 5. On each TV, open `https://YOUR_APP_DOMAIN/player`. In the dashboard choose **Pair a screen**, enter the code shown on the TV, and give the screen a name.
 6. Add content, create a playlist, and choose that playlist from the screen's **Publish playlist** menu.

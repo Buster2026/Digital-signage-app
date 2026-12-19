@@ -5,8 +5,7 @@ import {
   MapPin, MoreHorizontal, Music2, Play, Plus, Radio, RefreshCw, Search, ShieldCheck, Sparkles,
   Maximize2, Minimize2, Trash2, Tv2, Unlink, Upload, Users, X,
 } from 'lucide-react'
-import { ClerkProvider, SignInButton, useClerk, useSession, useUser } from '@clerk/react'
-import type { SupabaseClient } from '@supabase/supabase-js'
+import type { SupabaseClient, User } from '@supabase/supabase-js'
 import Cropper, { type Area } from 'react-easy-crop'
 import {
   createId, createPairingCode, detectMediaType, DEMO_PAIRING_KEY, getPlayerUrl, isDeviceOnline,
@@ -14,7 +13,7 @@ import {
   type DashboardData, type MediaAsset, type MediaType, type Playlist, type ScreenDevice,
   type SignageTemplate,
 } from './signage'
-import { clerkPublishableKey, cloudConfigured, createClerkSupabaseClient, supabase } from './supabase'
+import { cloudConfigured, supabase } from './supabase'
 import './App.css'
 
 type ViewName = 'overview' | 'library' | 'playlists' | 'screens' | 'templates'
@@ -32,19 +31,31 @@ const sections: { id: ViewName; label: string; icon: typeof Grid2X2 }[] = [
 
 function App() {
   if (window.location.pathname.startsWith('/player')) return <PlayerApp />
-  if (!cloudConfigured) return <DashboardApp authLoaded userId={null} userEmail={null} supabaseClient={null} onSignOut={async () => undefined} />
-  return <ClerkProvider publishableKey={clerkPublishableKey}><ClerkDashboard /></ClerkProvider>
+  if (!cloudConfigured || !supabase) return <DashboardApp authLoaded userId={null} userEmail={null} supabaseClient={null} onSignOut={async () => undefined} />
+  return <SupabaseDashboard client={supabase} />
 }
 
-function ClerkDashboard() {
-  const { isLoaded, user } = useUser()
-  const { isLoaded: sessionLoaded, session } = useSession()
-  const { signOut } = useClerk()
-  const client = useMemo(() => createClerkSupabaseClient(async () => session?.getToken() ?? null), [session])
+function SupabaseDashboard({ client }: { client: SupabaseClient }) {
+  const [authLoaded, setAuthLoaded] = useState(false)
+  const [user, setUser] = useState<User | null>(null)
+
+  useEffect(() => {
+    const { data: { subscription } } = client.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null)
+      setAuthLoaded(true)
+    })
+    return () => subscription.unsubscribe()
+  }, [client])
+
+  const signOut = useCallback(async () => {
+    const { error } = await client.auth.signOut()
+    if (error) throw error
+  }, [client])
+
   return <DashboardApp
-    authLoaded={isLoaded && sessionLoaded}
+    authLoaded={authLoaded}
     userId={user?.id ?? null}
-    userEmail={user?.primaryEmailAddress?.emailAddress ?? null}
+    userEmail={user?.email ?? null}
     supabaseClient={client}
     onSignOut={signOut}
   />
@@ -494,7 +505,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
     return <div className="loading-screen"><LoaderCircle className="spin" size={24} /> Connecting to your workspace…</div>
   }
   if (cloudConfigured && !userId) {
-    return <AuthScreen />
+    return supabaseClient ? <AuthScreen client={supabaseClient} /> : <div className="loading-screen">Supabase authentication is not configured.</div>
   }
 
   return (
@@ -880,8 +891,66 @@ function TemplateModal({ busy, template, onClose, onSubmit }: { busy: boolean; t
   </Modal>
 }
 
-function AuthScreen() {
-  return <div className="auth-page"><div className="auth-side"><a className="brand auth-brand" href="/"><span className="brand-mark"><Sparkles size={18} /></span><span>luma<span className="brand-light">screen</span></span></a><div className="auth-art"><span className="auth-sun" /><div className="auth-tv"><div><small>GOOD THINGS</small><strong>are happening<br />here.</strong></div></div><div className="auth-orbit orbit-one" /><div className="auth-orbit orbit-two" /><span className="auth-twinkle">✳</span></div><div className="auth-quote"><p>“A little more life<br />on every screen.”</p><span>YOUR SPACES, MADE BRIGHTER</span></div></div><div className="auth-main"><div className="auth-form"><span className="eyebrow">WELCOME TO LUMASCREEN</span><h1>Good to see you.</h1><p>Sign in to manage your screens and content.</p><SignInButton mode="modal"><button type="button" className="button button-dark auth-submit">Sign in or create an account <ArrowRight size={16} /></button></SignInButton><div className="auth-secure"><ShieldCheck size={15} /> Your content stays in your workspace.</div></div></div></div>
+function AuthScreen({ client }: { client: SupabaseClient }) {
+  const [mode, setMode] = useState<'sign-in' | 'sign-up'>('sign-in')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [feedback, setFeedback] = useState<{ tone: 'error' | 'success'; message: string } | null>(null)
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setBusy(true)
+    setFeedback(null)
+    try {
+      if (mode === 'sign-up') {
+        const { data, error } = await client.auth.signUp({
+          email: email.trim(),
+          password,
+          options: { emailRedirectTo: window.location.origin },
+        })
+        if (error) throw error
+        if (!data.session) {
+          setFeedback({ tone: 'success', message: 'Check your email and follow the confirmation link to finish creating your account.' })
+        }
+      } else {
+        const { error } = await client.auth.signInWithPassword({ email: email.trim(), password })
+        if (error) throw error
+      }
+    } catch (error) {
+      setFeedback({ tone: 'error', message: error instanceof Error ? error.message : 'Authentication failed. Please try again.' })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <div className="auth-page">
+    <div className="auth-side">
+      <a className="brand auth-brand" href="/"><span className="brand-mark"><Sparkles size={18} /></span><span>luma<span className="brand-light">screen</span></span></a>
+      <div className="auth-art"><span className="auth-sun" /><div className="auth-tv"><div><small>GOOD THINGS</small><strong>are happening<br />here.</strong></div></div><div className="auth-orbit orbit-one" /><div className="auth-orbit orbit-two" /><span className="auth-twinkle">✳</span></div>
+      <div className="auth-quote"><p>“A little more life<br />on every screen.”</p><span>YOUR SPACES, MADE BRIGHTER</span></div>
+    </div>
+    <div className="auth-main">
+      <form className="auth-form" onSubmit={(event) => void submit(event)}>
+        <span className="eyebrow">WELCOME TO LUMASCREEN</span>
+        <h1>{mode === 'sign-in' ? 'Good to see you.' : 'Create your account.'}</h1>
+        <p>{mode === 'sign-in' ? 'Sign in to manage your screens and content.' : 'Create an account to start managing your screens.'}</p>
+        <label className="field-label">Email address<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label>
+        <label className="field-label">Password<input type="password" autoComplete={mode === 'sign-in' ? 'current-password' : 'new-password'} minLength={mode === 'sign-up' ? 6 : undefined} required value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+        {feedback && <p className={`auth-feedback auth-feedback-${feedback.tone}`} role={feedback.tone === 'error' ? 'alert' : 'status'}>{feedback.message}</p>}
+        <button type="submit" className="button button-dark auth-submit" disabled={busy}>
+          {busy ? <LoaderCircle className="spin" size={16} /> : <>{mode === 'sign-in' ? 'Sign in' : 'Create account'} <ArrowRight size={16} /></>}
+        </button>
+        <p className="auth-switch">
+          {mode === 'sign-in' ? 'New to LumaScreen?' : 'Already have an account?'}{' '}
+          <button type="button" onClick={() => { setMode(mode === 'sign-in' ? 'sign-up' : 'sign-in'); setFeedback(null) }}>
+            {mode === 'sign-in' ? 'Create an account' : 'Sign in'}
+          </button>
+        </p>
+        <div className="auth-secure"><ShieldCheck size={15} /> Your content stays in your workspace.</div>
+      </form>
+    </div>
+  </div>
 }
 
 function PlayerApp() {
