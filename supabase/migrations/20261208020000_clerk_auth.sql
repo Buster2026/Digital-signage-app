@@ -1,3 +1,14 @@
+drop policy if exists "Owners manage their media" on public.media_assets;
+drop policy if exists "Owners manage their playlists" on public.playlists;
+drop policy if exists "Owners manage playlist items" on public.playlist_items;
+drop policy if exists "Owners view and update paired devices" on public.devices;
+drop policy if exists "Owners update paired devices" on public.devices;
+drop policy if exists "Owners delete paired devices" on public.devices;
+drop policy if exists "Owners manage their signage templates" on public.signage_templates;
+drop policy if exists "Owners upload signage media" on storage.objects;
+drop policy if exists "Owners replace signage media" on storage.objects;
+drop policy if exists "Owners delete signage media" on storage.objects;
+
 alter table public.media_assets
   drop constraint if exists media_assets_owner_id_fkey,
   alter column owner_id type text using owner_id::text,
@@ -17,19 +28,16 @@ alter table public.signage_templates
   alter column owner_id type text using owner_id::text,
   alter column owner_id set default (auth.jwt()->>'sub');
 
-drop policy if exists "Owners manage their media" on public.media_assets;
 create policy "Owners manage their media"
   on public.media_assets for all to authenticated
   using (owner_id = (select auth.jwt()->>'sub'))
   with check (owner_id = (select auth.jwt()->>'sub'));
 
-drop policy if exists "Owners manage their playlists" on public.playlists;
 create policy "Owners manage their playlists"
   on public.playlists for all to authenticated
   using (owner_id = (select auth.jwt()->>'sub'))
   with check (owner_id = (select auth.jwt()->>'sub'));
 
-drop policy if exists "Owners manage playlist items" on public.playlist_items;
 create policy "Owners manage playlist items"
   on public.playlist_items for all to authenticated
   using (exists (
@@ -45,12 +53,10 @@ create policy "Owners manage playlist items"
       and media_assets.owner_id = (select auth.jwt()->>'sub')
   ));
 
-drop policy if exists "Owners view and update paired devices" on public.devices;
 create policy "Owners view and update paired devices"
   on public.devices for select to authenticated
   using (owner_id = (select auth.jwt()->>'sub'));
 
-drop policy if exists "Owners update paired devices" on public.devices;
 create policy "Owners update paired devices"
   on public.devices for update to authenticated
   using (owner_id = (select auth.jwt()->>'sub'))
@@ -66,18 +72,15 @@ create policy "Owners update paired devices"
     )
   );
 
-drop policy if exists "Owners delete paired devices" on public.devices;
 create policy "Owners delete paired devices"
   on public.devices for delete to authenticated
   using (owner_id = (select auth.jwt()->>'sub'));
 
-drop policy if exists "Owners manage their signage templates" on public.signage_templates;
 create policy "Owners manage their signage templates"
   on public.signage_templates for all to authenticated
   using (owner_id = (select auth.jwt()->>'sub'))
   with check (owner_id = (select auth.jwt()->>'sub'));
 
-drop policy if exists "Owners upload signage media" on storage.objects;
 create policy "Owners upload signage media"
   on storage.objects for insert to authenticated
   with check (
@@ -85,7 +88,6 @@ create policy "Owners upload signage media"
     and (storage.foldername(name))[1] = (select auth.jwt()->>'sub')
   );
 
-drop policy if exists "Owners replace signage media" on storage.objects;
 create policy "Owners replace signage media"
   on storage.objects for update to authenticated
   using (
@@ -97,7 +99,6 @@ create policy "Owners replace signage media"
     and (storage.foldername(name))[1] = (select auth.jwt()->>'sub')
   );
 
-drop policy if exists "Owners delete signage media" on storage.objects;
 create policy "Owners delete signage media"
   on storage.objects for delete to authenticated
   using (
