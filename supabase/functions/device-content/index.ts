@@ -37,8 +37,8 @@ Deno.serve(async (request) => {
 
   const admin = createClient(url, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } })
   const deviceQuery = token
-    ? admin.from('devices').select('id,status,playlist_id,player_token,pairing_expires_at').eq('player_token', token).eq('status', 'paired')
-    : admin.from('devices').select('id,status,playlist_id,player_token,pairing_expires_at').eq('pairing_code', code)
+    ? admin.from('devices').select('id,status,playlist_id,player_token,pairing_expires_at,playback_state,playback_command,playback_command_id').eq('player_token', token).eq('status', 'paired')
+    : admin.from('devices').select('id,status,playlist_id,player_token,pairing_expires_at,playback_state,playback_command,playback_command_id').eq('pairing_code', code)
   const { data: device, error: deviceError } = await deviceQuery.maybeSingle()
   if (deviceError) {
     console.error('Could not read player pairing state:', deviceError.message)
@@ -97,7 +97,11 @@ Deno.serve(async (request) => {
 
   return jsonResponse({
     status: 'paired',
+    device_id: device.id,
     token: token ? undefined : device.player_token,
+    playback_state: device.playback_state,
+    playback_command: device.playback_command,
+    playback_command_id: device.playback_command_id,
     items,
   })
 })

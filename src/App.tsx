@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type 
 import {
   ArrowRight, ArrowUpRight, AudioLines, Bell, Check, ChevronDown, CircleHelp, Clapperboard,
   Cloud, FileImage, Film, Grid2X2, LayoutTemplate, Link2, LoaderCircle, LogOut, Monitor,
-  MapPin, MoreHorizontal, Music2, Play, Plus, Radio, RefreshCw, Search, ShieldCheck, Sparkles,
-  Maximize2, Minimize2, Trash2, Tv2, Unlink, Upload, Users, X,
+  MapPin, MoreHorizontal, Music2, Pause, Play, Plus, Radio, RefreshCw, Search, ShieldCheck, Sparkles,
+  Maximize2, Minimize2, SkipBack, SkipForward, Trash2, Tv2, Unlink, Upload, Users, X,
 } from 'lucide-react'
 import type { SupabaseClient, User } from '@supabase/supabase-js'
 import Cropper, { type Area } from 'react-easy-crop'
@@ -121,7 +121,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
       supabaseClient.from('media_assets').select('id,title,type,source_url,duration_seconds,created_at').order('created_at', { ascending: false }),
       supabaseClient.from('playlists').select('id,name').order('created_at', { ascending: false }),
       supabaseClient.from('playlist_items').select('playlist_id,media_id,position').order('position'),
-      supabaseClient.from('devices').select('id,name,location,status,last_seen_at,playlist_id').order('created_at', { ascending: false }),
+      supabaseClient.from('devices').select('id,name,location,status,last_seen_at,playlist_id,playback_state,playback_command,playback_command_id').order('created_at', { ascending: false }),
       supabaseClient.from('signage_templates').select('id,title,category,message,theme,created_at').order('created_at', { ascending: false }),
     ])
     const issue = assetsResult.error ?? playlistsResult.error ?? itemsResult.error ?? devicesResult.error ?? templatesResult.error
@@ -148,6 +148,9 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
       status: row.status === 'pending' ? 'pending' : isDeviceOnline(row.last_seen_at) ? 'online' : 'offline',
       lastSeenAt: row.last_seen_at,
       playlistId: row.playlist_id,
+      playbackState: row.playback_state === 'paused' ? 'paused' : 'playing',
+      playbackCommand: row.playback_command,
+      playbackCommandId: row.playback_command_id,
     }))
     const templates: SignageTemplate[] = (templatesResult.data ?? []).map((row) => ({
       id: row.id,
@@ -291,6 +294,9 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
           status: 'online',
           lastSeenAt: new Date().toISOString(),
           playlistId: null,
+          playbackState: 'playing',
+          playbackCommand: null,
+          playbackCommandId: null,
         }
         setData((current) => ({ ...current, devices: [device, ...current.devices] }))
         saveDemoPairingRequest({ ...request, status: 'paired', deviceId, deviceName: name })
@@ -329,6 +335,36 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
       notify('success', 'Playlist published. The screen will pick it up automatically.')
     } catch (error) {
       notify('error', `Could not publish playlist: ${(error as Error).message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function controlDevice(device: ScreenDevice, action: 'play' | 'pause' | 'next' | 'previous') {
+    if (!device.playlistId) return
+    const playbackState = action === 'play' ? 'playing' : action === 'pause' ? 'paused' : device.playbackState
+    const playbackCommandId = createId()
+    setBusy(true)
+    try {
+      if (cloudConfigured) {
+        if (!supabaseClient || !userId) throw new Error('Sign in before controlling a screen.')
+        const { error } = await supabaseClient.from('devices').update({
+          playback_state: playbackState,
+          playback_command: action,
+          playback_command_id: playbackCommandId,
+        }).eq('id', device.id)
+        if (error) throw error
+        await reload(userId)
+      } else {
+        setData((current) => ({
+          ...current,
+          devices: current.devices.map((item) => item.id === device.id
+            ? { ...item, playbackState, playbackCommand: action, playbackCommandId }
+            : item),
+        }))
+      }
+    } catch (error) {
+      notify('error', `Could not control ${device.name}: ${(error as Error).message}`)
     } finally {
       setBusy(false)
     }
@@ -558,7 +594,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
           {view === 'overview' && <Overview data={data} busy={busy} onChangeView={setView} onNewContent={() => setModal('content')} onNewPlaylist={() => openPlaylist()} onPair={() => setModal('pair')} onPublish={publish} onDelete={deleteDevice} onMove={openMove} />}
           {view === 'library' && <Library assets={visibleAssets} search={search} onSearch={setSearch} onAdd={() => setModal('content')} onDelete={deleteAsset} />}
           {view === 'playlists' && <Playlists data={data} onCreate={() => openPlaylist()} onEdit={(playlist) => openPlaylist('', playlist)} onDelete={deletePlaylist} />}
-          {view === 'screens' && <Screens data={data} busy={busy} onPair={() => setModal('pair')} onPublish={publish} onDelete={deleteDevice} onMove={openMove} />}
+          {view === 'screens' && <Screens data={data} busy={busy} onPair={() => setModal('pair')} onPublish={publish} onControl={controlDevice} onDelete={deleteDevice} onMove={openMove} />}
           {view === 'templates' && <Templates data={data} onCreate={() => openTemplate()} onEdit={openTemplate} onDelete={deleteTemplate} onUseTemplate={openPlaylist} />}
         </div>
       </main>
@@ -641,11 +677,13 @@ function Metric({ label, value, detail, icon, trend }: { label: string; value: s
   return <div className="metric-card"><div className="metric-top"><span className="metric-icon">{icon}</span><span className="metric-trend">{trend}</span></div><div className="metric-value">{value}</div><div className="metric-label">{label}</div><div className="metric-detail">{detail}</div></div>
 }
 
-function ScreenRow({ device, playlists, busy, onPublish, onDelete, onMove }: { device: ScreenDevice; playlists: Playlist[]; busy: boolean; onPublish: (device: ScreenDevice, playlistId: string) => void; onDelete: (device: ScreenDevice) => void; onMove: (device: ScreenDevice) => void }) {
+function ScreenRow({ device, playlists, assets = [], busy, onPublish, onControl, onDelete, onMove, showControls = false }: { device: ScreenDevice; playlists: Playlist[]; assets?: MediaAsset[]; busy: boolean; onPublish: (device: ScreenDevice, playlistId: string) => void; onControl?: (device: ScreenDevice, action: 'play' | 'pause' | 'next' | 'previous') => void; onDelete: (device: ScreenDevice) => void; onMove: (device: ScreenDevice) => void; showControls?: boolean }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   const playlist = playlists.find((item) => item.id === device.playlistId)
+  const previewAsset = playlist?.assetIds.map((id) => assets.find((asset) => asset.id === id)).find((asset): asset is MediaAsset => Boolean(asset))
   const online = device.status === 'online'
+  const previewStatus = !playlist ? 'READY' : device.playbackState === 'paused' ? 'PAUSED' : online ? 'LIVE' : 'OFFLINE'
   useEffect(() => {
     if (!menuOpen) return
     const closeOnOutsideClick = (event: PointerEvent) => {
@@ -663,9 +701,19 @@ function ScreenRow({ device, playlists, busy, onPublish, onDelete, onMove }: { d
         <option value="">{playlists.length ? 'Publish playlist…' : 'Create a playlist first'}</option>
         {playlists.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select>
+      {showControls && <div className={`screen-preview-square ${previewAsset?.type === 'image' ? 'screen-preview-image' : ''}`} title={previewAsset?.name ?? 'No playlist published'} style={previewAsset?.type === 'image' ? { backgroundImage: `url("${previewAsset.url}")` } : undefined}>
+        <span className={`screen-preview-state ${device.playbackState === 'paused' || !online ? 'preview-paused' : ''}`}>{previewStatus}</span>
+        {!previewAsset && <span className="screen-preview-placeholder">{playlist ? <LayoutTemplate size={17} /> : <Monitor size={17} />}</span>}
+        {previewAsset && previewAsset.type !== 'image' && <span className="screen-preview-placeholder">{assetIcon(previewAsset.type)}</span>}
+        <div className="screen-preview-controls">
+          <button aria-label={`Previous item on ${device.name}`} title="Previous item" disabled={busy || !playlist || !onControl} onClick={() => onControl?.(device, 'previous')}><SkipBack size={12} /></button>
+          <button aria-label={`${device.playbackState === 'paused' ? 'Play' : 'Pause'} ${device.name}`} title={device.playbackState === 'paused' ? 'Play' : 'Pause'} disabled={busy || !playlist || !onControl} onClick={() => onControl?.(device, device.playbackState === 'paused' ? 'play' : 'pause')}>{device.playbackState === 'paused' ? <Play size={13} fill="currentColor" /> : <Pause size={13} fill="currentColor" />}</button>
+          <button aria-label={`Next item on ${device.name}`} title="Next item" disabled={busy || !playlist || !onControl} onClick={() => onControl?.(device, 'next')}><SkipForward size={12} /></button>
+        </div>
+      </div>}
       <div className="screen-row-actions"><div className="screen-menu-wrap" ref={menuRef}><button className="icon-button row-more" aria-label={`More options for ${device.name}`} aria-haspopup="menu" aria-expanded={menuOpen} title="Screen options" onClick={() => setMenuOpen((open) => !open)}><MoreHorizontal size={18} /></button>{menuOpen && <div className="screen-menu" role="menu">
         <button role="menuitem" onClick={() => { setMenuOpen(false); window.open(getPlayerUrl(), '_blank', 'noopener,noreferrer') }}><Play size={14} /> Open player</button>
-        <button role="menuitem" onClick={() => { setMenuOpen(false); onMove(device) }}><MapPin size={14} /> Move to location</button>
+        <button role="menuitem" onClick={() => { setMenuOpen(false); onMove(device) }}><MapPin size={14} /> Move to room</button>
         <button role="menuitem" className="menu-danger" disabled={busy} onClick={() => { setMenuOpen(false); onDelete(device) }}><Unlink size={14} /> Unpair screen</button>
       </div>}</div><button className="icon-button row-delete" aria-label={`Unpair ${device.name}`} title="Unpair screen" disabled={busy} onClick={() => onDelete(device)}><Trash2 size={15} /></button></div>
     </div>
@@ -712,16 +760,16 @@ function Playlists({ data, onCreate, onEdit, onDelete }: { data: DashboardData; 
   </div>
 }
 
-function Screens({ data, busy, onPair, onPublish, onDelete, onMove }: { data: DashboardData; busy: boolean; onPair: () => void; onPublish: (device: ScreenDevice, playlistId: string) => void; onDelete: (device: ScreenDevice) => void; onMove: (device: ScreenDevice) => void }) {
+function Screens({ data, busy, onPair, onPublish, onControl, onDelete, onMove }: { data: DashboardData; busy: boolean; onPair: () => void; onPublish: (device: ScreenDevice, playlistId: string) => void; onControl: (device: ScreenDevice, action: 'play' | 'pause' | 'next' | 'previous') => void; onDelete: (device: ScreenDevice) => void; onMove: (device: ScreenDevice) => void }) {
   const online = data.devices.filter((item) => item.status === 'online').length
   const groups = [...new Set(data.devices.map((device) => device.location || 'Unassigned'))].sort((a, b) => a.localeCompare(b))
   return <div className="view-page"><PageTitle eyebrow="DEVICE NETWORK" title="Your screens" description="Pair TVs and browser-based players, then send them the right content." action={<button className="button button-dark" onClick={onPair}><Plus size={16} /> Pair a screen</button>} />
     <div className="screen-summary"><div><span className="summary-icon"><Tv2 size={17} /></span><strong>{data.devices.length}</strong><span>Total screens</span></div><div><span className="summary-icon summary-online"><Radio size={17} /></span><strong>{online}</strong><span>Online</span></div><div><span className="summary-icon summary-pending"><Link2 size={17} /></span><strong>{data.devices.filter((item) => item.status === 'pending').length}</strong><span>Awaiting approval</span></div></div>
-    <section className="surface-card directory-table"><div className="directory-header"><div><h3>Device directory</h3><p>Last activity updates automatically while a player is open.</p></div><button className="button button-outline button-small" onClick={() => window.open(getPlayerUrl(), '_blank', 'noopener,noreferrer')}><Play size={14} /> Open player</button></div>
+    <section className="surface-card directory-table"><div className="directory-header"><div><h3>Device directory</h3><p>Screens are grouped by room. Last activity updates while a player is open.</p></div><button className="button button-outline button-small" onClick={() => window.open(getPlayerUrl(), '_blank', 'noopener,noreferrer')}><Play size={14} /> Open player</button></div>
       {data.devices.length === 0 ? <EmptyInline icon={<Tv2 size={20} />} title="Your screens will show up here" text="Open the player on your TV or in a second browser tab, then approve its pairing code." action="Pair a screen" onClick={onPair} /> :
-        <div className="screen-groups">{groups.map((location) => {
-          const devices = data.devices.filter((device) => (device.location || 'Unassigned') === location)
-          return <section className="location-group" key={location}><h4><MapPin size={14} /> {location}<span>{devices.length}</span></h4><div className="screen-list full-screen-list">{devices.map((device) => <ScreenRow key={device.id} device={device} playlists={data.playlists} busy={busy} onPublish={onPublish} onDelete={onDelete} onMove={onMove} />)}</div></section>
+        <div className="screen-groups">{groups.map((room) => {
+          const devices = data.devices.filter((device) => (device.location || 'Unassigned') === room)
+          return <section className="location-group" key={room}><h4><MapPin size={14} /> {room}<span>{devices.length}</span></h4><div className="screen-list full-screen-list">{devices.map((device) => <ScreenRow key={device.id} device={device} playlists={data.playlists} assets={data.assets} busy={busy} onPublish={onPublish} onControl={onControl} onDelete={onDelete} onMove={onMove} showControls />)}</div></section>
         })}</div>}
     </section>
     {!cloudConfigured && <div className="info-banner"><ShieldCheck size={18} /><span><strong>Local demo pairing</strong> works between tabs in this browser. To pair a TV or device over your network, connect Supabase cloud credentials.</span></div>}
@@ -852,8 +900,8 @@ function PairModal({ busy, locations, onClose, onSubmit }: { busy: boolean; loca
       <div className="pair-steps"><div className="pair-step"><span>1</span><p>On your TV, open <a href="/player" target="_blank" rel="noreferrer">this player link <ArrowUpRight size={12} /></a>.</p></div><div className="pair-step"><span>2</span><p>Enter the eight-character pairing code displayed on the TV below.</p></div></div>
       <label className="field-label">Pairing code<input autoFocus required minLength={8} maxLength={8} placeholder="e.g. A3F8Q2KD" value={code} onChange={(event) => setCode(event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))} /></label>
       <label className="field-label">Give this screen a name<input required placeholder="e.g. Front lobby TV" value={name} onChange={(event) => setName(event.target.value)} /></label>
-      <label className="field-label">Location<select value={location} onChange={(event) => setLocation(event.target.value)}><option value="Unassigned">Unassigned</option>{availableLocations.map((item) => <option key={item} value={item}>{item}</option>)}<option value="__new__">+ Create a location…</option></select></label>
-      {location === '__new__' && <label className="field-label">New location<input autoFocus required maxLength={80} placeholder="e.g. Conference room one" value={customLocation} onChange={(event) => setCustomLocation(event.target.value)} /></label>}
+      <label className="field-label">Room<select value={location} onChange={(event) => setLocation(event.target.value)}><option value="Unassigned">Unassigned</option>{availableLocations.map((item) => <option key={item} value={item}>{item}</option>)}<option value="__new__">+ Create a room…</option></select></label>
+      {location === '__new__' && <label className="field-label">New room<input autoFocus required maxLength={80} placeholder="e.g. Conference room one" value={customLocation} onChange={(event) => setCustomLocation(event.target.value)} /></label>}
       {error && <p className="form-error">{error}</p>}
       {!cloudConfigured && <p className="demo-warning"><Cloud size={15} /> Demo pairing works in this browser only. For a TV on another device, follow the Supabase cloud setup in README.</p>}
       <div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Cancel</button><button type="submit" className="button button-dark" disabled={busy}>{busy ? <LoaderCircle className="spin" size={15} /> : <Link2 size={15} />} Pair screen</button></div>
@@ -866,10 +914,10 @@ function MoveScreenModal({ device, locations, busy, onClose, onSubmit }: { devic
   const [customLocation, setCustomLocation] = useState('')
   const chosenLocation = location === '__new__' ? customLocation.trim() : location
   const availableLocations = [...new Set(locations.includes('Unassigned') ? locations : ['Unassigned', ...locations])]
-  return <Modal title={`Move ${device.name}`} description="Choose an existing location or create a new one." onClose={onClose}>
+  return <Modal title={`Move ${device.name}`} description="Choose an existing room or create a new one." onClose={onClose}>
     <form className="modal-form" onSubmit={(event) => { event.preventDefault(); if (chosenLocation) onSubmit(chosenLocation) }}>
-      <label className="field-label">Location<select value={location} onChange={(event) => setLocation(event.target.value)}>{availableLocations.map((item) => <option key={item} value={item}>{item}</option>)}<option value="__new__">+ Create a location…</option></select></label>
-      {location === '__new__' && <label className="field-label">New location<input autoFocus required maxLength={80} placeholder="e.g. Conference room one" value={customLocation} onChange={(event) => setCustomLocation(event.target.value)} /></label>}
+      <label className="field-label">Room<select value={location} onChange={(event) => setLocation(event.target.value)}>{availableLocations.map((item) => <option key={item} value={item}>{item}</option>)}<option value="__new__">+ Create a room…</option></select></label>
+      {location === '__new__' && <label className="field-label">New room<input autoFocus required maxLength={80} placeholder="e.g. Conference room one" value={customLocation} onChange={(event) => setCustomLocation(event.target.value)} /></label>}
       <div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Cancel</button><button type="submit" className="button button-dark" disabled={busy || !chosenLocation}>{busy ? <LoaderCircle className="spin" size={15} /> : <MapPin size={15} />} Move screen</button></div>
     </form>
   </Modal>
@@ -961,9 +1009,39 @@ function PlayerApp() {
   const [pairError, setPairError] = useState('')
   const [connected, setConnected] = useState(false)
   const [audioEnabled, setAudioEnabled] = useState(false)
+  const [playbackState, setPlaybackState] = useState<'playing' | 'paused'>('playing')
   const [reconnecting, setReconnecting] = useState(false)
   const [pairAttempt, setPairAttempt] = useState(0)
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const activeDeviceId = useRef('')
+  const lastPlaybackCommandId = useRef<string | null>(null)
+  const playbackSyncInitialized = useRef(false)
+  const assetCount = useRef(assets.length)
+  useEffect(() => {
+    assetCount.current = assets.length
+  }, [assets.length])
+
+  function previous() {
+    setIndex((currentIndex) => assetCount.current ? (currentIndex - 1 + assetCount.current) % assetCount.current : 0)
+  }
+
+  function syncPlayback(deviceId: string, state: 'playing' | 'paused', command: ScreenDevice['playbackCommand'], commandId: string | null) {
+    if (activeDeviceId.current !== deviceId) {
+      activeDeviceId.current = deviceId
+      lastPlaybackCommandId.current = null
+      playbackSyncInitialized.current = false
+    }
+    setPlaybackState(state)
+    if (!playbackSyncInitialized.current) {
+      playbackSyncInitialized.current = true
+      lastPlaybackCommandId.current = commandId
+      return
+    }
+    if (!commandId || commandId === lastPlaybackCommandId.current) return
+    lastPlaybackCommandId.current = commandId
+    if (command === 'next') setIndex((current) => assetCount.current ? (current + 1) % assetCount.current : 0)
+    if (command === 'previous') previous()
+  }
 
   useEffect(() => {
     if (cloudConfigured) return
@@ -992,6 +1070,7 @@ function PlayerApp() {
         .filter((asset): asset is MediaAsset => Boolean(asset)) ?? []
       setCode('')
       setConnected(true)
+      if (device) syncPlayback(device.id, device.playbackState, device.playbackCommand, device.playbackCommandId)
       setAssets((current) => current.length === playlistAssets.length && current.every((asset, index) => asset.id === playlistAssets[index]?.id)
         ? current
         : playlistAssets)
@@ -1035,6 +1114,14 @@ function PlayerApp() {
           localStorage.setItem('luma-player-token', data.token)
           setToken(data.token)
         }
+        if (data.status === 'paired' && typeof data.device_id === 'string') {
+          syncPlayback(
+            data.device_id,
+            data.playback_state === 'paused' ? 'paused' : 'playing',
+            data.playback_command,
+            typeof data.playback_command_id === 'string' ? data.playback_command_id : null,
+          )
+        }
         if (Array.isArray(data.items)) {
           const playlistAssets: MediaAsset[] = data.items.map((row: Record<string, unknown>) => ({
             id: String(row.id),
@@ -1044,7 +1131,10 @@ function PlayerApp() {
             duration: Number(row.duration_seconds ?? 12),
             createdAt: new Date().toISOString(),
           }))
-          setAssets(playlistAssets)
+          setAssets((current) => current.length === playlistAssets.length && current.every((asset, index) => {
+            const nextAsset = playlistAssets[index]
+            return asset.id === nextAsset?.id && asset.url === nextAsset.url && asset.duration === nextAsset.duration
+          }) ? current : playlistAssets)
           localStorage.setItem('luma-last-playlist', JSON.stringify(playlistAssets))
         }
         setConnected(data.status === 'paired')
@@ -1069,17 +1159,18 @@ function PlayerApp() {
     if (token || code) void sync()
     const timer = window.setInterval(() => {
       if (token || code) void sync()
-    }, 20_000)
+    }, 5_000)
     return () => { active = false; window.clearInterval(timer) }
   }, [token, code, pairAttempt])
 
   useEffect(() => {
     if (assets.length < 2) return
+    if (playbackState === 'paused') return
     const asset = assets[index % assets.length]
     if (asset.type === 'video' || asset.type === 'youtube' || asset.type === 'audio') return
     const timer = window.setTimeout(() => setIndex((current) => (current + 1) % assets.length), Math.max(asset.duration, 5) * 1000)
     return () => window.clearTimeout(timer)
-  }, [assets, index])
+  }, [assets, index, playbackState])
 
   useEffect(() => {
     let wakeLock: WakeLockSentinel | undefined
@@ -1092,19 +1183,44 @@ function PlayerApp() {
   const current = assets[index % Math.max(assets.length, 1)]
   function next() { setIndex((currentIndex) => assets.length ? (currentIndex + 1) % assets.length : 0) }
   if (!cloudConfigured) {
-    return <div className="player-shell"><div className="player-top"><span className="player-brand"><span className="brand-mark"><Sparkles size={16} /></span> luma<span>screen</span></span><span className={`player-demo ${connected ? 'player-connected' : ''}`}><i /> {connected ? 'PAIRED · LOCAL DEMO' : 'PAIRING CODE'}</span><div className="player-top-actions"><FullscreenButton /><a className="player-exit" href="/">Open dashboard <ArrowUpRight size={14} /></a></div></div><div className="player-stage">{current ? <PlayerMedia asset={current} onEnded={next} audioEnabled={audioEnabled} onAudioElement={(element) => { audioRef.current = element }} /> : code ? <PairCodeScreen code={code} localDemo /> : <div className="player-wait"><div className="player-wait-icon"><Monitor size={27} /></div><h1>Screen paired.</h1><p>Choose a playlist for this screen from the dashboard.</p><button className="button button-light" onClick={() => { localStorage.removeItem(DEMO_PAIRING_KEY); setPairAttempt((attempt) => attempt + 1) }}>Get a new pairing code <RefreshCw size={14} /></button></div>}</div><div className="player-footer"><span><span className={`status-dot ${connected ? 'online' : 'offline'}`} /> {connected ? 'Paired in this browser' : 'Local demo · same browser only'}</span><span>{current ? `${String(index + 1).padStart(2, '0')} / ${String(assets.length).padStart(2, '0')}` : connected ? 'Waiting for a published playlist' : 'Enter this code in the dashboard'}</span>{current && <button onClick={() => { setAudioEnabled(true); void audioRef.current?.play().catch(() => undefined) }}>Enable audio</button>}</div></div>
+    return <div className="player-shell"><div className="player-top"><span className="player-brand"><span className="brand-mark"><Sparkles size={16} /></span> luma<span>screen</span></span><span className={`player-demo ${connected ? 'player-connected' : ''}`}><i /> {connected ? 'PAIRED · LOCAL DEMO' : 'PAIRING CODE'}</span><div className="player-top-actions"><FullscreenButton /><a className="player-exit" href="/">Open dashboard <ArrowUpRight size={14} /></a></div></div><div className="player-stage">{current ? <PlayerMedia asset={current} onEnded={next} audioEnabled={audioEnabled} playbackState={playbackState} onAudioElement={(element) => { audioRef.current = element }} /> : code ? <PairCodeScreen code={code} localDemo /> : <div className="player-wait"><div className="player-wait-icon"><Monitor size={27} /></div><h1>Screen paired.</h1><p>Choose a playlist for this screen from the dashboard.</p><button className="button button-light" onClick={() => { localStorage.removeItem(DEMO_PAIRING_KEY); setPairAttempt((attempt) => attempt + 1) }}>Get a new pairing code <RefreshCw size={14} /></button></div>}</div><div className="player-footer"><span><span className={`status-dot ${connected ? 'online' : 'offline'}`} /> {connected ? 'Paired in this browser' : 'Local demo · same browser only'}</span><span>{current ? `${String(index + 1).padStart(2, '0')} / ${String(assets.length).padStart(2, '0')}` : connected ? 'Waiting for a published playlist' : 'Enter this code in the dashboard'}</span>{current && playbackState === 'paused' && <span>Playback paused</span>}{current && <button onClick={() => { setAudioEnabled(true); void audioRef.current?.play().catch(() => undefined) }}>Enable audio</button>}</div></div>
   }
 
   return <div className="player-shell"><div className="player-top"><span className="player-brand"><span className="brand-mark"><Sparkles size={16} /></span> luma<span>screen</span></span><span className={`player-demo ${connected ? 'player-connected' : ''}`}><i /> {connected ? 'CONNECTED' : reconnecting ? 'RECONNECTING' : 'PAIRING PLAYER'}</span><div className="player-top-actions"><FullscreenButton /><button className="player-exit" onClick={() => { localStorage.removeItem('luma-player-token'); localStorage.removeItem('luma-last-playlist'); setToken(''); setAssets([]); setCode('') }}>Reset player <RefreshCw size={13} /></button></div></div><div className="player-stage">
-    {current ? <PlayerMedia asset={current} onEnded={next} audioEnabled={audioEnabled} onAudioElement={(element) => { audioRef.current = element }} /> : code ? <PairCodeScreen code={code} /> : <div className="player-wait"><div className="player-wait-icon"><LoaderCircle className="spin" size={26} /></div><h1>{pairError ? 'We hit a small snag.' : 'Your screen is ready.'}</h1><p>{pairError || 'Your screen is paired. Choose a playlist in your dashboard to start playing.'}</p>{pairError && <button className="button button-light" onClick={() => { setPairError(''); setCode(''); setReconnecting(false); setPairAttempt((attempt) => attempt + 1) }}>Try again <RefreshCw size={14} /></button>}</div>}
-  </div><div className="player-footer"><span><span className={`status-dot ${connected ? 'online' : 'offline'}`} /> {connected ? 'Connected to your workspace' : reconnecting ? 'Playing the last synced playlist' : 'Waiting for your playlist'}</span><span>{current ? `${String(index + 1).padStart(2, '0')} / ${String(assets.length).padStart(2, '0')}` : 'Pair once, publish from anywhere'}</span>{current && <button onClick={() => { setAudioEnabled(true); void audioRef.current?.play().catch(() => undefined) }}>Enable audio</button>}</div></div>
+    {current ? <PlayerMedia asset={current} onEnded={next} audioEnabled={audioEnabled} playbackState={playbackState} onAudioElement={(element) => { audioRef.current = element }} /> : code ? <PairCodeScreen code={code} /> : <div className="player-wait"><div className="player-wait-icon"><LoaderCircle className="spin" size={26} /></div><h1>{pairError ? 'We hit a small snag.' : 'Your screen is ready.'}</h1><p>{pairError || 'Your screen is paired. Choose a playlist in your dashboard to start playing.'}</p>{pairError && <button className="button button-light" onClick={() => { setPairError(''); setCode(''); setReconnecting(false); setPairAttempt((attempt) => attempt + 1) }}>Try again <RefreshCw size={14} /></button>}</div>}
+  </div><div className="player-footer"><span><span className={`status-dot ${connected ? 'online' : 'offline'}`} /> {connected ? 'Connected to your workspace' : reconnecting ? 'Playing the last synced playlist' : 'Waiting for your playlist'}</span><span>{current ? `${String(index + 1).padStart(2, '0')} / ${String(assets.length).padStart(2, '0')}` : 'Pair once, publish from anywhere'}</span>{current && playbackState === 'paused' && <span>Playback paused</span>}{current && <button onClick={() => { setAudioEnabled(true); void audioRef.current?.play().catch(() => undefined) }}>Enable audio</button>}</div></div>
 }
 
-function PlayerMedia({ asset, onEnded, audioEnabled, onAudioElement }: { asset: MediaAsset; onEnded: () => void; audioEnabled: boolean; onAudioElement: (element: HTMLAudioElement | null) => void }) {
+function PlayerMedia({ asset, onEnded, audioEnabled, playbackState, onAudioElement }: { asset: MediaAsset; onEnded: () => void; audioEnabled: boolean; playbackState: 'playing' | 'paused'; onAudioElement: (element: HTMLAudioElement | null) => void }) {
+  const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null)
+  const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  useEffect(() => {
+    if (asset.type === 'video' || asset.type === 'audio') {
+      if (playbackState === 'paused') mediaRef.current?.pause()
+      else void mediaRef.current?.play().catch(() => undefined)
+    }
+    if (asset.type === 'youtube') {
+      iframeRef.current?.contentWindow?.postMessage(JSON.stringify({
+        event: 'command',
+        func: playbackState === 'paused' ? 'pauseVideo' : 'playVideo',
+        args: [],
+      }), 'https://www.youtube-nocookie.com')
+    }
+  }, [asset.id, asset.type, playbackState])
+
+  function sendYoutubePlayback() {
+    if (asset.type !== 'youtube') return
+    iframeRef.current?.contentWindow?.postMessage(JSON.stringify({
+      event: 'command',
+      func: playbackState === 'paused' ? 'pauseVideo' : 'playVideo',
+      args: [],
+    }), 'https://www.youtube-nocookie.com')
+  }
+
   if (asset.type === 'image') return <div className="player-image" style={{ backgroundImage: `url("${asset.url}")` }} aria-label={asset.name}><span>{asset.name}</span></div>
-  if (asset.type === 'youtube' || asset.type === 'slides') return <iframe className="player-iframe" src={toEmbedUrl(asset)} title={asset.name} allow="autoplay; encrypted-media; fullscreen" allowFullScreen />
-  if (asset.type === 'video') return <video className="player-video" src={asset.url} autoPlay muted={!audioEnabled} playsInline onEnded={onEnded} />
-  return <div className="player-audio"><div className="audio-cover"><Music2 size={44} /></div><span className="eyebrow">NOW PLAYING</span><h2>{asset.name}</h2><audio ref={onAudioElement} src={asset.url} autoPlay={audioEnabled} controls onEnded={onEnded} /></div>
+  if (asset.type === 'youtube' || asset.type === 'slides') return <iframe ref={iframeRef} className="player-iframe" src={asset.type === 'slides' && playbackState === 'paused' ? toEmbedUrl(asset).replace('start=true&loop=true', 'start=false&loop=false') : toEmbedUrl(asset)} title={asset.name} allow="autoplay; encrypted-media; fullscreen" allowFullScreen onLoad={sendYoutubePlayback} />
+  if (asset.type === 'video') return <video ref={(element) => { mediaRef.current = element }} className="player-video" src={asset.url} autoPlay muted={!audioEnabled} playsInline onEnded={onEnded} />
+  return <div className="player-audio"><div className="audio-cover"><Music2 size={44} /></div><span className="eyebrow">NOW PLAYING</span><h2>{asset.name}</h2><audio ref={(element) => { mediaRef.current = element; onAudioElement(element) }} src={asset.url} autoPlay={audioEnabled && playbackState === 'playing'} controls onEnded={onEnded} /></div>
 }
 
 function PairCodeScreen({ code, localDemo = false }: { code: string; localDemo?: boolean }) {

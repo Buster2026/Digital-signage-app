@@ -4,11 +4,12 @@ LumaScreen is a cloud-backed digital signage dashboard and browser player. The d
 
 ## What is included
 
-- Dashboard for a content library, editable playlists, reusable templates, and a location-grouped screen directory.
+- Dashboard for a content library, editable playlists, reusable templates, and a room-grouped screen directory.
 - YouTube and Google Slides links, direct image/video/audio links, and image/video/audio uploads. Image uploads include draggable crop, zoom, and 16:9, 4:3, square, and portrait presets.
 - A TV/browser pairing flow using a temporary eight-character code.
-- Playlist publishing, screen move/unpair actions, player fullscreen control, heartbeats, and playlist refreshes every 20 seconds.
-- Create and remove custom templates; pair and move screens into existing or newly created locations.
+- Playlist publishing, screen move/unpair actions, player fullscreen control, and per-screen play/pause/previous/next controls.
+- Screens sync playback controls every five seconds. Pausing a Google Slides deck stops its autoplay; resuming reloads the deck.
+- Create and remove custom templates; pair and move screens into existing or newly created rooms.
 - Installable PWA dashboard/player, with a cached app shell and best-effort caching of public images and uploaded media.
 - Local demo mode for exploring the dashboard without cloud credentials. Its pairing code works between tabs in the same browser; pairing actual TVs or other devices requires the cloud setup below.
 
@@ -40,6 +41,7 @@ npm run dev
    - [`supabase/migrations/20261208010000_locations_and_templates.sql`](./supabase/migrations/20261208010000_locations_and_templates.sql)
    - [`supabase/migrations/20261208020000_clerk_auth.sql`](./supabase/migrations/20261208020000_clerk_auth.sql)
    - [`supabase/migrations/20261219000000_supabase_auth.sql`](./supabase/migrations/20261219000000_supabase_auth.sql)
+   - [`supabase/migrations/20261220000000_screen_playback_controls.sql`](./supabase/migrations/20261220000000_screen_playback_controls.sql)
 3. Install and authenticate the Supabase CLI, then link this folder to the project:
 
    ```sh

@@ -22,6 +22,9 @@ export interface ScreenDevice {
   status: 'online' | 'offline' | 'pending'
   lastSeenAt: string | null
   playlistId: string | null
+  playbackState: 'playing' | 'paused'
+  playbackCommand: 'play' | 'pause' | 'next' | 'previous' | null
+  playbackCommandId: string | null
 }
 
 export interface SignageTemplate {
@@ -98,7 +101,13 @@ export function readDemoData(): DashboardData {
     }
     return {
       ...parsed,
-      devices: parsed.devices.map((device) => ({ ...device, location: device.location || 'Unassigned' })),
+      devices: parsed.devices.map((device) => ({
+        ...device,
+        location: device.location || 'Unassigned',
+        playbackState: device.playbackState === 'paused' ? 'paused' : 'playing',
+        playbackCommand: device.playbackCommand ?? null,
+        playbackCommandId: device.playbackCommandId ?? null,
+      })),
       templates: Array.isArray(parsed.templates) ? parsed.templates : [],
     }
   } catch {
@@ -152,7 +161,7 @@ export function toEmbedUrl(asset: MediaAsset): string {
     const videoId = parsed.hostname === 'youtu.be'
       ? parsed.pathname.slice(1)
       : parsed.searchParams.get('v') ?? parsed.pathname.split('/').filter(Boolean).at(-1) ?? ''
-    return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?autoplay=1&mute=1&controls=0&loop=1&playlist=${encodeURIComponent(videoId)}&rel=0`
+    return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?autoplay=1&mute=1&controls=0&loop=1&playlist=${encodeURIComponent(videoId)}&rel=0&enablejsapi=1&origin=${encodeURIComponent(window.location.origin)}`
   }
   if (asset.type === 'slides') {
     return asset.url.replace(/\/edit(?:\?.*)?$/, '/embed?start=true&loop=true&delayms=10000')
