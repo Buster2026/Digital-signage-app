@@ -7,6 +7,7 @@ LumaScreen is a cloud-backed digital signage dashboard and browser player. The d
 - Dashboard for a content library, editable playlists, reusable templates, and a room-grouped screen directory.
 - YouTube and Google Slides links, direct image/video/audio links, and image/video/audio uploads. Image uploads include draggable crop, zoom, and 16:9, 4:3, square, and portrait presets.
 - A TV/browser pairing flow using a temporary eight-character code.
+- A legacy JavaScript fallback for TV browsers as old as Chromium 38, Safari 10.1, and Firefox 45.
 - Playlist publishing, screen move/unpair actions, player fullscreen control, and per-screen play/pause/previous/next/blackout controls.
 - Screen cards preview the current playlist item and sync its identity and playback state every five seconds. Pausing a Google Slides deck stops its autoplay; resuming reloads the deck.
 - Phone-friendly screen cards, labeled bottom navigation, and touch-sized playback controls.
@@ -20,7 +21,7 @@ LumaScreen is a cloud-backed digital signage dashboard and browser player. The d
 - Node.js 22 or newer and npm.
 - A Supabase project with Supabase Auth enabled.
 - A GitHub repository connected to Vercel (or another static web host with SPA rewrites).
-- A TV or player device with a modern browser.
+- A TV or player device with a browser that supports TLS 1.2 and the media formats you plan to play. Older TV browsers and media codecs vary by model.
 
 ## Run locally
 
@@ -81,7 +82,7 @@ The screen preview and blackout migration adds the currently displayed media ref
 2. Add `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` as Vercel environment variables for Preview and Production, then redeploy. Remove the old `VITE_CLERK_PUBLISHABLE_KEY` variable.
 3. Set the Supabase Auth Site URL to your Vercel production URL and allow redirect patterns for `https://YOUR_APP_DOMAIN/**` and `http://localhost:5173/**`, so workspace invitation links continue through email confirmation.
 4. Open the production URL on the Mac and sign in. In Chrome, choose **Install LumaScreen** from the browser menu; in Safari, use **File → Add to Dock**.
-5. On each TV, open `https://YOUR_APP_DOMAIN/player`. In the dashboard choose **Pair a screen**, enter the code shown on the TV, and give the screen a name.
+5. On each TV, open `https://YOUR_APP_DOMAIN/player`. The TV displays a pairing code; on your computer or phone, choose **Pair a screen** in LumaScreen, enter the code, and give the screen a name.
 6. Add content, create a playlist, and choose that playlist from the screen's **Publish playlist** menu.
 
 The dashboard and player are served from the hosted site; they do not depend on the Mac remaining open. A player keeps its most recently synced playlist in browser storage and can play cached content during a network interruption, but third-party YouTube/Slides embeds, un-cached video, and cloud updates require connectivity. Browser autoplay rules may require a one-time interaction to enable audio. Content owners must allow the screen browser to access linked/embedded media.

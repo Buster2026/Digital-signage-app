@@ -1,10 +1,15 @@
 import react from '@vitejs/plugin-react'
+import legacy from '@vitejs/plugin-legacy'
 import { defineConfig } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
 
 export default defineConfig({
   plugins: [
     react(),
+    legacy({
+      targets: ['chrome >= 38', 'safari >= 10.1', 'firefox >= 45'],
+      additionalLegacyPolyfills: ['whatwg-fetch'],
+    }),
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.svg'],

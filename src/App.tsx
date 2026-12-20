@@ -1581,7 +1581,7 @@ function PlayerMedia({ asset, onEnded, audioEnabled, playbackState, onAudioEleme
 }
 
 function PairCodeScreen({ code, localDemo = false }: { code: string; localDemo?: boolean }) {
-  return <div className="pair-screen"><div className="pair-screen-icon"><Tv2 size={25} /></div><span className="eyebrow">CONNECT THIS SCREEN</span><h1>One little code.<br /><em>One big screen.</em></h1><p>In your dashboard, choose <strong>Pair a screen</strong> and enter this code.</p><div className="pair-code">{code.split('').map((character, characterIndex) => <span key={characterIndex}>{character}</span>)}</div><small>{localDemo ? 'Demo code · works in another tab in this browser only.' : 'This code expires in 10 minutes.'}</small></div>
+  return <div className="pair-screen"><div className="pair-screen-icon"><Tv2 size={25} /></div><span className="eyebrow">PAIR THIS TV</span><h1>One little code.<br /><em>One big screen.</em></h1><p>On your computer or phone, open LumaScreen, choose <strong>Pair a screen</strong>, and enter this code.</p><div className="pair-code">{code.split('').map((character, characterIndex) => <span key={characterIndex}>{character}</span>)}</div><small>{localDemo ? 'Demo code · works in another tab in this browser only.' : 'This code expires in 10 minutes.'}</small></div>
 }
 
 function FullscreenButton() {
