@@ -15,6 +15,9 @@ export interface Playlist {
   assetIds: string[]
 }
 
+export type PlaybackState = 'playing' | 'paused' | 'black'
+export type PlaybackCommand = 'play' | 'pause' | 'next' | 'previous' | 'black'
+
 export interface ScreenDevice {
   id: string
   name: string
@@ -22,8 +25,9 @@ export interface ScreenDevice {
   status: 'online' | 'offline' | 'pending'
   lastSeenAt: string | null
   playlistId: string | null
-  playbackState: 'playing' | 'paused'
-  playbackCommand: 'play' | 'pause' | 'next' | 'previous' | null
+  currentMediaId: string | null
+  playbackState: PlaybackState
+  playbackCommand: PlaybackCommand | null
   playbackCommandId: string | null
 }
 
@@ -43,7 +47,8 @@ export interface DashboardData {
   templates: SignageTemplate[]
 }
 
-const DEMO_KEY = 'luma-signage-demo-v1'
+export const DEMO_DATA_KEY = 'luma-signage-demo-v1'
+const DEMO_KEY = DEMO_DATA_KEY
 export const DEMO_PAIRING_KEY = 'luma-signage-demo-pairing-v1'
 export const PAIRING_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 
@@ -104,7 +109,8 @@ export function readDemoData(): DashboardData {
       devices: parsed.devices.map((device) => ({
         ...device,
         location: device.location || 'Unassigned',
-        playbackState: device.playbackState === 'paused' ? 'paused' : 'playing',
+        currentMediaId: device.currentMediaId ?? null,
+        playbackState: device.playbackState === 'black' ? 'black' : device.playbackState === 'paused' ? 'paused' : 'playing',
         playbackCommand: device.playbackCommand ?? null,
         playbackCommandId: device.playbackCommandId ?? null,
       })),

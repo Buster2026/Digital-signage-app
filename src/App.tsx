@@ -2,15 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type 
 import {
   ArrowRight, ArrowUpRight, AudioLines, Bell, Check, ChevronDown, CircleHelp, Clapperboard,
   Cloud, FileImage, Film, Grid2X2, LayoutTemplate, Link2, LoaderCircle, LogOut, Monitor,
-  MapPin, MoreHorizontal, Music2, Pause, Play, Plus, Radio, RefreshCw, Search, ShieldCheck, Sparkles,
-  Maximize2, Minimize2, SkipBack, SkipForward, Trash2, Tv2, Unlink, Upload, Users, X,
+  MapPin, MoreHorizontal, Moon, Music2, Pause, Play, Plus, Radio, RefreshCw, Search, ShieldCheck, Sparkles,
+  Maximize2, Minimize2, SkipBack, SkipForward, Sun, Trash2, Tv2, Unlink, Upload, Users, X,
 } from 'lucide-react'
 import type { SupabaseClient, User } from '@supabase/supabase-js'
 import Cropper, { type Area } from 'react-easy-crop'
 import {
-  createId, createPairingCode, detectMediaType, DEMO_PAIRING_KEY, getPlayerUrl, isDeviceOnline,
+  createId, createPairingCode, detectMediaType, DEMO_DATA_KEY, DEMO_PAIRING_KEY, getPlayerUrl, isDeviceOnline,
   readDemoData, readDemoPairingRequest, saveDemoData, saveDemoPairingRequest, toEmbedUrl,
-  type DashboardData, type MediaAsset, type MediaType, type Playlist, type ScreenDevice,
+  type DashboardData, type MediaAsset, type MediaType, type PlaybackCommand, type PlaybackState, type Playlist, type ScreenDevice,
   type SignageTemplate,
 } from './signage'
 import { cloudConfigured, supabase } from './supabase'
@@ -18,6 +18,9 @@ import './App.css'
 
 type ViewName = 'overview' | 'library' | 'playlists' | 'screens' | 'templates'
 type Notice = { tone: 'success' | 'error' | 'info'; text: string }
+type Workspace = { id: string; name: string; role: 'owner' | 'admin' | 'member'; createdAt: string }
+type WorkspaceMember = { userId: string; email: string; role: Workspace['role'] }
+type WorkspaceInvite = { id: string; email: string; createdAt: string; expiresAt: string }
 
 const emptyData: DashboardData = { assets: [], playlists: [], devices: [], templates: [] }
 const TODAY_LABEL = new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }).format(new Date()).toUpperCase()
@@ -53,6 +56,7 @@ function SupabaseDashboard({ client }: { client: SupabaseClient }) {
   }, [client])
 
   return <DashboardApp
+    key={user?.id ?? 'signed-out'}
     authLoaded={authLoaded}
     userId={user?.id ?? null}
     userEmail={user?.email ?? null}
@@ -69,19 +73,29 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
   onSignOut: () => Promise<void>
 }) {
   const [view, setView] = useState<ViewName>('overview')
-  const [dataState, setDataState] = useState<{ ownerId: string | null; value: DashboardData }>(() => ({
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([])
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null)
+  const [workspacesLoaded, setWorkspacesLoaded] = useState(!cloudConfigured)
+  const [workspaceError, setWorkspaceError] = useState('')
+  const [workspaceRetry, setWorkspaceRetry] = useState(0)
+  const [workspaceMembers, setWorkspaceMembers] = useState<WorkspaceMember[]>([])
+  const [workspaceInvites, setWorkspaceInvites] = useState<WorkspaceInvite[]>([])
+  const [workspaceDetailsRefresh, setWorkspaceDetailsRefresh] = useState(0)
+  const [inviteUrl, setInviteUrl] = useState('')
+  const [dataState, setDataState] = useState<{ ownerId: string | null; workspaceId: string | null; value: DashboardData }>(() => ({
     ownerId: userId,
+    workspaceId: null,
     value: cloudConfigured ? emptyData : readDemoData(),
   }))
-  const data = cloudConfigured && dataState.ownerId !== userId ? emptyData : dataState.value
+  const data = cloudConfigured && (dataState.ownerId !== userId || dataState.workspaceId !== activeWorkspaceId) ? emptyData : dataState.value
   const setData = useCallback<Dispatch<SetStateAction<DashboardData>>>((action) => {
     setDataState((current) => {
-      const currentValue = cloudConfigured && current.ownerId !== userId ? emptyData : current.value
-      return { ownerId: userId, value: typeof action === 'function' ? action(currentValue) : action }
+      const currentValue = cloudConfigured && (current.ownerId !== userId || current.workspaceId !== activeWorkspaceId) ? emptyData : current.value
+      return { ownerId: userId, workspaceId: activeWorkspaceId, value: typeof action === 'function' ? action(currentValue) : action }
     })
-  }, [userId])
+  }, [activeWorkspaceId, userId])
   const [notice, setNotice] = useState<Notice | null>(null)
-  const [modal, setModal] = useState<'content' | 'playlist' | 'pair' | 'template' | 'move' | null>(null)
+  const [modal, setModal] = useState<'content' | 'playlist' | 'pair' | 'template' | 'move' | 'workspace' | null>(null)
   const [busy, setBusy] = useState(false)
   const [search, setSearch] = useState('')
   const [playlistPreset, setPlaylistPreset] = useState('')
@@ -89,6 +103,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
   const [editingTemplate, setEditingTemplate] = useState<SignageTemplate | null>(null)
   const [movingDevice, setMovingDevice] = useState<ScreenDevice | null>(null)
   const userIdRef = useRef(userId)
+  const processedInviteToken = useRef<string | null>(null)
 
   useEffect(() => {
     userIdRef.current = userId
@@ -115,14 +130,97 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
     window.setTimeout(() => setNotice(null), 4200)
   }, [])
 
-  const reload = useCallback(async (currentUserId: string) => {
-    if (!cloudConfigured || !supabaseClient || !currentUserId) return
+  const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceId) ?? null
+
+  useEffect(() => {
+    if (!cloudConfigured) return
+    if (!authLoaded || !userId || !supabaseClient) return
+
+    let active = true
+    async function loadWorkspaces() {
+      setWorkspaceError('')
+      let invitationWorkspaceId: string | null = null
+      try {
+        const token = new URLSearchParams(window.location.search).get('invite')
+        if (token && processedInviteToken.current !== token) {
+          processedInviteToken.current = token
+          try {
+            const { data: acceptedInvite, error: inviteError } = await supabaseClient!.rpc('accept_workspace_invite', { p_token: token })
+            if (inviteError) throw inviteError
+            invitationWorkspaceId = acceptedInvite?.workspace_id ?? null
+            window.history.replaceState(null, '', window.location.pathname)
+            notify('success', `You joined ${acceptedInvite?.workspace_name ?? 'the workspace'}.`)
+          } catch (error) {
+            processedInviteToken.current = null
+            notify('error', `Could not accept workspace invitation: ${(error as Error).message}`)
+          }
+        }
+
+        const { data: membershipRows, error: membershipError } = await supabaseClient!.from('workspace_members')
+          .select('workspace_id,role')
+          .eq('user_id', userId)
+        if (membershipError) throw membershipError
+        let memberships = membershipRows ?? []
+        if (memberships.length === 0) {
+          const { data: createdWorkspace, error: createError } = await supabaseClient!.rpc('create_workspace', {
+            p_name: `${userEmail?.split('@')[0] || 'My'} Studio`,
+          })
+          if (createError) throw createError
+          memberships = [{ workspace_id: createdWorkspace.id, role: 'owner' }]
+        }
+
+        const workspaceIds = memberships.map((membership) => membership.workspace_id)
+        const { data: workspaceRows, error: workspaceQueryError } = await supabaseClient!.from('workspaces')
+          .select('id,name,created_at')
+          .in('id', workspaceIds)
+          .order('created_at')
+        if (workspaceQueryError) throw workspaceQueryError
+        const availableWorkspaces: Workspace[] = (workspaceRows ?? []).map((workspace) => ({
+          id: workspace.id,
+          name: workspace.name,
+          createdAt: workspace.created_at,
+          role: memberships.find((membership) => membership.workspace_id === workspace.id)?.role ?? 'member',
+        }))
+        if (!active) return
+        setWorkspaces(availableWorkspaces)
+
+        const storedWorkspaceId = localStorage.getItem(`luma-active-workspace-${userId}`)
+        const selectedWorkspaceId = availableWorkspaces.some((workspace) => workspace.id === invitationWorkspaceId)
+          ? invitationWorkspaceId
+          : availableWorkspaces.some((workspace) => workspace.id === storedWorkspaceId)
+            ? storedWorkspaceId
+            : availableWorkspaces[0]?.id ?? null
+        setActiveWorkspaceId(selectedWorkspaceId)
+        if (selectedWorkspaceId) localStorage.setItem(`luma-active-workspace-${userId}`, selectedWorkspaceId)
+      } catch (error) {
+        if (!active) return
+        setWorkspaceError((error as Error).message)
+        notify('error', `Could not load your workspaces: ${(error as Error).message}`)
+      } finally {
+        if (active) setWorkspacesLoaded(true)
+      }
+    }
+    void loadWorkspaces()
+    return () => { active = false }
+  }, [authLoaded, notify, supabaseClient, userEmail, userId, workspaceRetry])
+
+  function selectWorkspace(workspaceId: string) {
+    if (!workspaces.some((workspace) => workspace.id === workspaceId)) return
+    setActiveWorkspaceId(workspaceId)
+    if (userId) localStorage.setItem(`luma-active-workspace-${userId}`, workspaceId)
+    setWorkspaceMembers([])
+    setWorkspaceInvites([])
+    setInviteUrl('')
+  }
+
+  const reload = useCallback(async (currentUserId: string, currentWorkspaceId = activeWorkspaceId) => {
+    if (!cloudConfigured || !supabaseClient || !currentUserId || !currentWorkspaceId) return
     const [assetsResult, playlistsResult, itemsResult, devicesResult, templatesResult] = await Promise.all([
-      supabaseClient.from('media_assets').select('id,title,type,source_url,duration_seconds,created_at').order('created_at', { ascending: false }),
-      supabaseClient.from('playlists').select('id,name').order('created_at', { ascending: false }),
+      supabaseClient.from('media_assets').select('id,title,type,source_url,duration_seconds,created_at').eq('workspace_id', currentWorkspaceId).order('created_at', { ascending: false }),
+      supabaseClient.from('playlists').select('id,name').eq('workspace_id', currentWorkspaceId).order('created_at', { ascending: false }),
       supabaseClient.from('playlist_items').select('playlist_id,media_id,position').order('position'),
-      supabaseClient.from('devices').select('id,name,location,status,last_seen_at,playlist_id,playback_state,playback_command,playback_command_id').order('created_at', { ascending: false }),
-      supabaseClient.from('signage_templates').select('id,title,category,message,theme,created_at').order('created_at', { ascending: false }),
+      supabaseClient.from('devices').select('id,name,location,status,last_seen_at,playlist_id,current_media_id,playback_state,playback_command,playback_command_id').eq('workspace_id', currentWorkspaceId).order('created_at', { ascending: false }),
+      supabaseClient.from('signage_templates').select('id,title,category,message,theme,created_at').eq('workspace_id', currentWorkspaceId).order('created_at', { ascending: false }),
     ])
     const issue = assetsResult.error ?? playlistsResult.error ?? itemsResult.error ?? devicesResult.error ?? templatesResult.error
     if (issue) throw issue
@@ -148,7 +246,8 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
       status: row.status === 'pending' ? 'pending' : isDeviceOnline(row.last_seen_at) ? 'online' : 'offline',
       lastSeenAt: row.last_seen_at,
       playlistId: row.playlist_id,
-      playbackState: row.playback_state === 'paused' ? 'paused' : 'playing',
+      currentMediaId: row.current_media_id,
+      playbackState: row.playback_state === 'black' ? 'black' : row.playback_state === 'paused' ? 'paused' : 'playing',
       playbackCommand: row.playback_command,
       playbackCommandId: row.playback_command_id,
     }))
@@ -161,11 +260,11 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
       createdAt: row.created_at,
     }))
     setData({ assets, playlists, devices, templates })
-  }, [setData, supabaseClient])
+  }, [activeWorkspaceId, setData, supabaseClient])
 
   useEffect(() => {
     if (!cloudConfigured || !authLoaded) return
-    if (!userId || !supabaseClient) {
+    if (!userId || !supabaseClient || !activeWorkspaceId) {
       return
     }
     const load = () => {
@@ -176,11 +275,124 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
     return () => {
       window.clearInterval(refreshTimer)
     }
-  }, [authLoaded, notify, reload, supabaseClient, userId])
+  }, [activeWorkspaceId, authLoaded, notify, reload, supabaseClient, userId])
+
+  useEffect(() => {
+    if (modal !== 'workspace' || !cloudConfigured || !supabaseClient || !activeWorkspaceId) return
+    let active = true
+    async function loadWorkspaceDetails() {
+      try {
+        const { data: members, error: membersError } = await supabaseClient!.from('workspace_members')
+          .select('user_id,email,role')
+          .eq('workspace_id', activeWorkspaceId)
+          .order('created_at')
+        if (membersError) throw membersError
+        let invitations: WorkspaceInvite[] = []
+        if (activeWorkspace?.role === 'owner' || activeWorkspace?.role === 'admin') {
+          const { data: invites, error: invitesError } = await supabaseClient!.from('workspace_invites')
+            .select('id,email,created_at,expires_at')
+            .eq('workspace_id', activeWorkspaceId)
+            .is('accepted_at', null)
+            .gt('expires_at', new Date().toISOString())
+            .order('created_at', { ascending: false })
+          if (invitesError) throw invitesError
+          invitations = (invites ?? []).map((invite) => ({
+            id: invite.id,
+            email: invite.email,
+            createdAt: invite.created_at,
+            expiresAt: invite.expires_at,
+          }))
+        }
+        if (!active) return
+        setWorkspaceMembers((members ?? []).map((member) => ({
+          userId: member.user_id,
+          email: member.email,
+          role: member.role,
+        })))
+        setWorkspaceInvites(invitations)
+      } catch (error) {
+        if (active) notify('error', `Could not load workspace members: ${(error as Error).message}`)
+      }
+    }
+    void loadWorkspaceDetails()
+    return () => { active = false }
+  }, [activeWorkspace?.role, activeWorkspaceId, modal, notify, supabaseClient, workspaceDetailsRefresh])
 
   useEffect(() => {
     if (!cloudConfigured) saveDemoData(data)
   }, [data])
+
+  useEffect(() => {
+    if (cloudConfigured) return
+    const syncDemoData = (event: StorageEvent) => {
+      if (event.key === DEMO_DATA_KEY) setData(readDemoData())
+    }
+    window.addEventListener('storage', syncDemoData)
+    return () => window.removeEventListener('storage', syncDemoData)
+  }, [setData])
+
+  async function createWorkspace(name: string) {
+    if (!supabaseClient || !userId) throw new Error('Sign in before creating a workspace.')
+    setBusy(true)
+    try {
+      const { data: createdWorkspace, error } = await supabaseClient.rpc('create_workspace', { p_name: name })
+      if (error) throw error
+      const workspace: Workspace = {
+        id: createdWorkspace.id,
+        name: createdWorkspace.name,
+        role: 'owner',
+        createdAt: new Date().toISOString(),
+      }
+      setWorkspaces((current) => [...current, workspace])
+      setActiveWorkspaceId(workspace.id)
+      localStorage.setItem(`luma-active-workspace-${userId}`, workspace.id)
+      setWorkspaceMembers([{ userId, email: userEmail ?? '', role: 'owner' }])
+      setWorkspaceInvites([])
+      setInviteUrl('')
+      notify('success', `${workspace.name} is ready.`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function inviteWorkspaceMember(email: string) {
+    if (!supabaseClient || !userId || !activeWorkspaceId) throw new Error('Open a workspace before inviting members.')
+    setBusy(true)
+    try {
+      const { data: invitation, error } = await supabaseClient.from('workspace_invites')
+        .insert({
+          workspace_id: activeWorkspaceId,
+          email: email.trim().toLowerCase(),
+          role: 'member',
+          invited_by: userId,
+        })
+        .select('token')
+        .single()
+      if (error) throw error
+      const url = new URL(window.location.origin)
+      url.searchParams.set('invite', invitation.token)
+      setInviteUrl(url.toString())
+      setWorkspaceDetailsRefresh((current) => current + 1)
+      notify('success', `Invitation link created for ${email.trim()}.`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function revokeWorkspaceInvite(invite: WorkspaceInvite) {
+    if (!supabaseClient) throw new Error('Sign in before changing invitations.')
+    setBusy(true)
+    try {
+      const { error } = await supabaseClient.from('workspace_invites').delete().eq('id', invite.id)
+      if (error) throw error
+      setWorkspaceDetailsRefresh((current) => current + 1)
+      notify('success', `Invitation for ${invite.email} was revoked.`)
+    } catch (error) {
+      notify('error', `Could not revoke invitation: ${(error as Error).message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function addContent(input: { name: string; url?: string; file?: File; duration: number }) {
     setBusy(true)
@@ -189,10 +401,10 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
       let url = input.url ?? ''
       let name = input.name || input.file?.name || 'Untitled content'
       if (cloudConfigured) {
-        if (!supabaseClient || !userId) throw new Error('Sign in before adding content.')
+        if (!supabaseClient || !userId || !activeWorkspaceId) throw new Error('Select a workspace before adding content.')
         if (input.file) {
           const safeName = input.file.name.replace(/[^a-zA-Z0-9._-]/g, '-')
-          const path = `${userId}/${createId()}-${safeName}`
+          const path = `${activeWorkspaceId}/${userId}/${createId()}-${safeName}`
           const { error: uploadError } = await supabaseClient.storage.from('signage-media').upload(path, input.file, {
             contentType: input.file.type || undefined,
             upsert: false,
@@ -203,6 +415,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
         }
         const { error } = await supabaseClient.from('media_assets').insert({
           owner_id: userId,
+          workspace_id: activeWorkspaceId,
           title: name,
           type,
           source_url: url,
@@ -231,7 +444,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
     setBusy(true)
     try {
       if (cloudConfigured) {
-        if (!supabaseClient || !userId) throw new Error('Sign in before creating a playlist.')
+        if (!supabaseClient || !userId || !activeWorkspaceId) throw new Error('Select a workspace before creating a playlist.')
         let targetId = playlistId
         if (targetId) {
           const { error } = await supabaseClient.rpc('update_playlist', {
@@ -242,7 +455,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
           if (error) throw error
         } else {
           const { data: playlist, error } = await supabaseClient.from('playlists')
-            .insert({ owner_id: userId, name })
+            .insert({ owner_id: userId, workspace_id: activeWorkspaceId, name })
             .select('id')
             .single()
           if (error) throw error
@@ -294,6 +507,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
           status: 'online',
           lastSeenAt: new Date().toISOString(),
           playlistId: null,
+          currentMediaId: null,
           playbackState: 'playing',
           playbackCommand: null,
           playbackCommandId: null,
@@ -304,8 +518,8 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
         notify('success', `${name} is paired in this browser demo. Choose a playlist to publish.`)
         return
       }
-      if (!supabaseClient || !userId) throw new Error('Sign in before pairing a screen.')
-      const { error } = await supabaseClient.functions.invoke('approve-device', { body: { code: code.trim().toUpperCase(), name, location } })
+      if (!supabaseClient || !userId || !activeWorkspaceId) throw new Error('Select a workspace before pairing a screen.')
+      const { error } = await supabaseClient.functions.invoke('approve-device', { body: { code: code.trim().toUpperCase(), name, location, workspace_id: activeWorkspaceId } })
       if (error) throw error
       await reload(userId)
       setModal(null)
@@ -320,7 +534,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
       if (!playlistId) return
       setData((current) => ({
         ...current,
-        devices: current.devices.map((item) => item.id === device.id ? { ...item, playlistId } : item),
+        devices: current.devices.map((item) => item.id === device.id ? { ...item, playlistId, currentMediaId: null } : item),
       }))
       if (!cloudConfigured) notify('success', 'Playlist published to this browser demo screen.')
       return
@@ -329,7 +543,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
     if (!supabaseClient || !userId) return
     setBusy(true)
     try {
-      const { error } = await supabaseClient.from('devices').update({ playlist_id: playlistId }).eq('id', device.id)
+      const { error } = await supabaseClient.from('devices').update({ playlist_id: playlistId, current_media_id: null }).eq('id', device.id)
       if (error) throw error
       await reload(userId)
       notify('success', 'Playlist published. The screen will pick it up automatically.')
@@ -340,9 +554,9 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
     }
   }
 
-  async function controlDevice(device: ScreenDevice, action: 'play' | 'pause' | 'next' | 'previous') {
-    if (!device.playlistId) return
-    const playbackState = action === 'play' ? 'playing' : action === 'pause' ? 'paused' : device.playbackState
+  async function controlDevice(device: ScreenDevice, action: PlaybackCommand) {
+    if (!device.playlistId && action !== 'black' && !(action === 'play' && device.playbackState === 'black')) return
+    const playbackState: PlaybackState = action === 'black' ? 'black' : action === 'play' ? 'playing' : action === 'pause' ? 'paused' : device.playbackState
     const playbackCommandId = createId()
     setBusy(true)
     try {
@@ -420,7 +634,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
     setBusy(true)
     try {
       if (cloudConfigured) {
-        if (!supabaseClient || !userId) throw new Error('Sign in before saving a template.')
+        if (!supabaseClient || !userId || !activeWorkspaceId) throw new Error('Select a workspace before saving a template.')
         const values = {
           title: input.title,
           category: input.category,
@@ -429,7 +643,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
         }
         const { error } = templateId
           ? await supabaseClient.from('signage_templates').update(values).eq('id', templateId)
-          : await supabaseClient.from('signage_templates').insert({ owner_id: userId, ...values })
+          : await supabaseClient.from('signage_templates').insert({ owner_id: userId, workspace_id: activeWorkspaceId, ...values })
         if (error) throw error
         await reload(userId)
       } else {
@@ -543,6 +757,12 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
   if (cloudConfigured && !userId) {
     return supabaseClient ? <AuthScreen client={supabaseClient} /> : <div className="loading-screen">Supabase authentication is not configured.</div>
   }
+  if (cloudConfigured && userId && !workspacesLoaded) {
+    return <div className="loading-screen"><LoaderCircle className="spin" size={24} /> Loading your studios…</div>
+  }
+  if (cloudConfigured && userId && workspaceError) {
+    return <div className="loading-screen workspace-load-error"><p>We couldn’t load your studio workspaces.</p><small>{workspaceError}</small><button className="button button-dark" onClick={() => { setWorkspaceError(''); setWorkspacesLoaded(false); setWorkspaceRetry((current) => current + 1) }}>Try again</button></div>
+  }
 
   return (
     <div className="app-shell">
@@ -552,9 +772,18 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
           <span>luma<span className="brand-light">screen</span></span>
         </a>
         <div className="workspace-switcher">
-          <span className="workspace-icon">S</span>
-          <span className="workspace-copy"><strong>Studio workspace</strong><small>{cloudConfigured ? 'Cloud workspace' : 'Local demo workspace'}</small></span>
-          <ChevronDown size={15} />
+          <span className="workspace-icon">{activeWorkspace?.name.slice(0, 1).toUpperCase() ?? 'S'}</span>
+          <span className="workspace-copy">
+            <select className="workspace-select" aria-label="Switch workspace" value={activeWorkspaceId ?? ''} disabled={workspaces.length < 2} onChange={(event) => selectWorkspace(event.target.value)}>
+              {cloudConfigured && workspaces.length === 0 && <option value="">No workspaces</option>}
+              {!cloudConfigured && <option value="">Studio workspace</option>}
+              {workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+            </select>
+            <small>{cloudConfigured ? activeWorkspace?.role ?? 'Cloud workspace' : 'Local demo workspace'}</small>
+          </span>
+          {cloudConfigured
+            ? <button className="icon-button workspace-manage" aria-label="Manage workspace" title="Manage workspace" onClick={() => setModal('workspace')}><Users size={15} /></button>
+            : <ChevronDown size={15} />}
         </div>
         <p className="nav-caption">WORKSPACE</p>
         <nav className="primary-nav">
@@ -575,7 +804,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
           <button className="nav-item support-link" onClick={() => setNotice({ tone: 'info', text: 'Setup help is available in the project README.' })}><CircleHelp size={18} /> Help & setup</button>
           <div className="profile-row">
             <div className="avatar">{(userEmail?.[0] ?? 'S').toUpperCase()}</div>
-            <span className="profile-name"><strong>{userEmail?.split('@')[0] ?? 'Studio admin'}</strong><small>Workspace owner</small></span>
+            <span className="profile-name"><strong>{userEmail?.split('@')[0] ?? 'Studio admin'}</strong><small>{activeWorkspace?.role ?? 'Workspace owner'}</small></span>
             {cloudConfigured && <button className="icon-button" aria-label="Sign out" onClick={signOut}><LogOut size={16} /></button>}
           </div>
         </div>
@@ -583,8 +812,9 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
 
       <main className="main-panel">
         <header className="topbar">
-          <div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><strong>{sections.find((section) => section.id === view)?.label}</strong></div>
+          <div className="breadcrumbs"><span>{activeWorkspace?.name ?? 'Workspace'}</span><span className="crumb-slash">/</span><strong>{sections.find((section) => section.id === view)?.label}</strong></div>
           <div className="topbar-actions">
+            {cloudConfigured && <button className="icon-button mobile-workspace-manage" aria-label="Manage workspace" title="Manage workspace" onClick={() => setModal('workspace')}><Users size={17} /></button>}
             {!cloudConfigured && <span className="demo-pill"><span /> Demo mode</span>}
             <button className="icon-button notification-button" aria-label="Notifications" onClick={() => notify('info', 'You’re all caught up.')}><Bell size={18} /><i /></button>
             <button className="avatar small-avatar" aria-label="Account">{(userEmail?.[0] ?? 'S').toUpperCase()}</button>
@@ -603,6 +833,7 @@ function DashboardApp({ authLoaded, userId, userEmail, supabaseClient, onSignOut
       {modal === 'pair' && <PairModal busy={busy} locations={data.devices.map((device) => device.location)} onClose={() => setModal(null)} onSubmit={pairDevice} />}
       {modal === 'move' && movingDevice && <MoveScreenModal device={movingDevice} locations={data.devices.map((device) => device.location)} busy={busy} onClose={() => { setModal(null); setMovingDevice(null) }} onSubmit={(location) => moveDevice(movingDevice, location)} />}
       {modal === 'template' && <TemplateModal busy={busy} template={editingTemplate} onClose={() => setModal(null)} onSubmit={createTemplate} />}
+      {modal === 'workspace' && activeWorkspace && <WorkspaceModal workspace={activeWorkspace} workspaces={workspaces} members={workspaceMembers} invites={workspaceInvites} inviteUrl={inviteUrl} busy={busy} onClose={() => setModal(null)} onSelectWorkspace={selectWorkspace} onCreateWorkspace={createWorkspace} onInvite={inviteWorkspaceMember} onRevoke={revokeWorkspaceInvite} />}
       {notice && <Toast notice={notice} onClose={() => setNotice(null)} />}
     </div>
   )
@@ -677,13 +908,17 @@ function Metric({ label, value, detail, icon, trend }: { label: string; value: s
   return <div className="metric-card"><div className="metric-top"><span className="metric-icon">{icon}</span><span className="metric-trend">{trend}</span></div><div className="metric-value">{value}</div><div className="metric-label">{label}</div><div className="metric-detail">{detail}</div></div>
 }
 
-function ScreenRow({ device, playlists, assets = [], busy, onPublish, onControl, onDelete, onMove, showControls = false }: { device: ScreenDevice; playlists: Playlist[]; assets?: MediaAsset[]; busy: boolean; onPublish: (device: ScreenDevice, playlistId: string) => void; onControl?: (device: ScreenDevice, action: 'play' | 'pause' | 'next' | 'previous') => void; onDelete: (device: ScreenDevice) => void; onMove: (device: ScreenDevice) => void; showControls?: boolean }) {
+function ScreenRow({ device, playlists, assets = [], busy, onPublish, onControl, onDelete, onMove, showControls = false }: { device: ScreenDevice; playlists: Playlist[]; assets?: MediaAsset[]; busy: boolean; onPublish: (device: ScreenDevice, playlistId: string) => void; onControl?: (device: ScreenDevice, action: PlaybackCommand) => void; onDelete: (device: ScreenDevice) => void; onMove: (device: ScreenDevice) => void; showControls?: boolean }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   const playlist = playlists.find((item) => item.id === device.playlistId)
-  const previewAsset = playlist?.assetIds.map((id) => assets.find((asset) => asset.id === id)).find((asset): asset is MediaAsset => Boolean(asset))
+  const playlistAssets = playlist?.assetIds.map((id) => assets.find((asset) => asset.id === id)).filter((asset): asset is MediaAsset => Boolean(asset)) ?? []
+  const previewAsset = playlistAssets.find((asset) => asset.id === device.currentMediaId) ?? playlistAssets[0]
+  const imageUrl = previewAsset?.type === 'image' ? previewAsset.url : previewAsset?.type === 'youtube' ? youtubeThumbnail(previewAsset.url) : ''
   const online = device.status === 'online'
-  const previewStatus = !playlist ? 'READY' : device.playbackState === 'paused' ? 'PAUSED' : online ? 'LIVE' : 'OFFLINE'
+  const isBlack = device.playbackState === 'black'
+  const previewStatus = device.status === 'pending' ? 'PAIRING' : !online ? 'OFFLINE' : isBlack ? 'BLACK' : !playlist ? 'READY' : device.playbackState === 'paused' ? 'PAUSED' : 'LIVE'
+  const controlsDisabled = busy || !onControl || device.status === 'pending'
   useEffect(() => {
     if (!menuOpen) return
     const closeOnOutsideClick = (event: PointerEvent) => {
@@ -701,14 +936,19 @@ function ScreenRow({ device, playlists, assets = [], busy, onPublish, onControl,
         <option value="">{playlists.length ? 'Publish playlist…' : 'Create a playlist first'}</option>
         {playlists.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select>
-      {showControls && <div className={`screen-preview-square ${previewAsset?.type === 'image' ? 'screen-preview-image' : ''}`} title={previewAsset?.name ?? 'No playlist published'} style={previewAsset?.type === 'image' ? { backgroundImage: `url("${previewAsset.url}")` } : undefined}>
-        <span className={`screen-preview-state ${device.playbackState === 'paused' || !online ? 'preview-paused' : ''}`}>{previewStatus}</span>
-        {!previewAsset && <span className="screen-preview-placeholder">{playlist ? <LayoutTemplate size={17} /> : <Monitor size={17} />}</span>}
-        {previewAsset && previewAsset.type !== 'image' && <span className="screen-preview-placeholder">{assetIcon(previewAsset.type)}</span>}
+      {showControls && <div className="screen-preview-card" title={previewAsset?.name ?? 'No content published'}>
+        <div className={`screen-preview-stage ${isBlack ? 'screen-preview-black' : ''}`}>
+          <span className={`screen-preview-state ${previewStatus === 'OFFLINE' || previewStatus === 'PAUSED' ? 'preview-paused' : ''} ${isBlack ? 'preview-black' : ''}`}>{previewStatus}</span>
+          {!isBlack && imageUrl && <img className="screen-preview-image" src={imageUrl} alt="" loading="lazy" onError={(event) => { event.currentTarget.hidden = true }} />}
+          {!isBlack && !imageUrl && <span className="screen-preview-placeholder">{previewAsset ? assetIcon(previewAsset.type) : playlist ? <LayoutTemplate size={22} /> : <Monitor size={22} />}</span>}
+          {!isBlack && previewAsset && <span className="screen-preview-name"><strong>{previewAsset.name}</strong><small>{capitalize(previewAsset.type)} · {previewAsset.duration}s</small></span>}
+          {isBlack && <span className="screen-preview-blackout-label">Screen is black</span>}
+        </div>
         <div className="screen-preview-controls">
-          <button aria-label={`Previous item on ${device.name}`} title="Previous item" disabled={busy || !playlist || !onControl} onClick={() => onControl?.(device, 'previous')}><SkipBack size={12} /></button>
-          <button aria-label={`${device.playbackState === 'paused' ? 'Play' : 'Pause'} ${device.name}`} title={device.playbackState === 'paused' ? 'Play' : 'Pause'} disabled={busy || !playlist || !onControl} onClick={() => onControl?.(device, device.playbackState === 'paused' ? 'play' : 'pause')}>{device.playbackState === 'paused' ? <Play size={13} fill="currentColor" /> : <Pause size={13} fill="currentColor" />}</button>
-          <button aria-label={`Next item on ${device.name}`} title="Next item" disabled={busy || !playlist || !onControl} onClick={() => onControl?.(device, 'next')}><SkipForward size={12} /></button>
+          <button aria-label={`Previous item on ${device.name}`} title="Previous item" disabled={controlsDisabled || !playlist} onClick={() => onControl?.(device, 'previous')}><SkipBack size={15} /></button>
+          <button aria-label={`${device.playbackState === 'playing' ? 'Pause' : 'Play'} ${device.name}`} title={device.playbackState === 'playing' ? 'Pause' : 'Play'} disabled={controlsDisabled || (!playlist && !isBlack)} onClick={() => onControl?.(device, device.playbackState === 'playing' ? 'pause' : 'play')}>{device.playbackState === 'playing' ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}</button>
+          <button aria-label={`Next item on ${device.name}`} title="Next item" disabled={controlsDisabled || !playlist} onClick={() => onControl?.(device, 'next')}><SkipForward size={15} /></button>
+          <button className="screen-blackout-button" aria-label={isBlack ? `Turn screen back on for ${device.name}` : `Turn screen black on ${device.name}`} aria-pressed={isBlack} title={isBlack ? 'Turn screen on' : 'Turn screen black'} disabled={controlsDisabled} onClick={() => onControl?.(device, isBlack ? 'play' : 'black')}>{isBlack ? <Sun size={16} /> : <Moon size={16} />}</button>
         </div>
       </div>}
       <div className="screen-row-actions"><div className="screen-menu-wrap" ref={menuRef}><button className="icon-button row-more" aria-label={`More options for ${device.name}`} aria-haspopup="menu" aria-expanded={menuOpen} title="Screen options" onClick={() => setMenuOpen((open) => !open)}><MoreHorizontal size={18} /></button>{menuOpen && <div className="screen-menu" role="menu">
@@ -718,6 +958,19 @@ function ScreenRow({ device, playlists, assets = [], busy, onPublish, onControl,
       </div>}</div><button className="icon-button row-delete" aria-label={`Unpair ${device.name}`} title="Unpair screen" disabled={busy} onClick={() => onDelete(device)}><Trash2 size={15} /></button></div>
     </div>
   )
+}
+
+function youtubeThumbnail(url: string) {
+  try {
+    const parsed = new URL(url)
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '')
+    if (!['youtu.be', 'youtube.com', 'm.youtube.com', 'youtube-nocookie.com'].includes(host)) return ''
+    const pathId = parsed.pathname.match(/^\/(?:embed|shorts|live)\/([\w-]{11})/)?.[1]
+    const id = host === 'youtu.be' ? parsed.pathname.slice(1, 12) : parsed.searchParams.get('v') ?? pathId
+    return id && /^[\w-]{11}$/.test(id) ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : ''
+  } catch {
+    return ''
+  }
 }
 
 function AssetRow({ asset }: { asset: MediaAsset }) {
@@ -760,7 +1013,7 @@ function Playlists({ data, onCreate, onEdit, onDelete }: { data: DashboardData; 
   </div>
 }
 
-function Screens({ data, busy, onPair, onPublish, onControl, onDelete, onMove }: { data: DashboardData; busy: boolean; onPair: () => void; onPublish: (device: ScreenDevice, playlistId: string) => void; onControl: (device: ScreenDevice, action: 'play' | 'pause' | 'next' | 'previous') => void; onDelete: (device: ScreenDevice) => void; onMove: (device: ScreenDevice) => void }) {
+function Screens({ data, busy, onPair, onPublish, onControl, onDelete, onMove }: { data: DashboardData; busy: boolean; onPair: () => void; onPublish: (device: ScreenDevice, playlistId: string) => void; onControl: (device: ScreenDevice, action: PlaybackCommand) => void; onDelete: (device: ScreenDevice) => void; onMove: (device: ScreenDevice) => void }) {
   const online = data.devices.filter((item) => item.status === 'online').length
   const groups = [...new Set(data.devices.map((device) => device.location || 'Unassigned'))].sort((a, b) => a.localeCompare(b))
   return <div className="view-page"><PageTitle eyebrow="DEVICE NETWORK" title="Your screens" description="Pair TVs and browser-based players, then send them the right content." action={<button className="button button-dark" onClick={onPair}><Plus size={16} /> Pair a screen</button>} />
@@ -774,6 +1027,95 @@ function Screens({ data, busy, onPair, onPublish, onControl, onDelete, onMove }:
     </section>
     {!cloudConfigured && <div className="info-banner"><ShieldCheck size={18} /><span><strong>Local demo pairing</strong> works between tabs in this browser. To pair a TV or device over your network, connect Supabase cloud credentials.</span></div>}
   </div>
+}
+
+function WorkspaceModal({ workspace, workspaces, members, invites, inviteUrl, busy, onClose, onSelectWorkspace, onCreateWorkspace, onInvite, onRevoke }: {
+  workspace: Workspace
+  workspaces: Workspace[]
+  members: WorkspaceMember[]
+  invites: WorkspaceInvite[]
+  inviteUrl: string
+  busy: boolean
+  onClose: () => void
+  onSelectWorkspace: (workspaceId: string) => void
+  onCreateWorkspace: (name: string) => Promise<void>
+  onInvite: (email: string) => Promise<void>
+  onRevoke: (invite: WorkspaceInvite) => Promise<void>
+}) {
+  const [workspaceName, setWorkspaceName] = useState('')
+  const [email, setEmail] = useState('')
+  const [error, setError] = useState('')
+  const [copied, setCopied] = useState(false)
+  const canInvite = workspace.role === 'owner' || workspace.role === 'admin'
+
+  async function createWorkspace(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError('')
+    try {
+      await onCreateWorkspace(workspaceName.trim())
+      setWorkspaceName('')
+    } catch (issue) {
+      setError((issue as Error).message)
+    }
+  }
+
+  async function inviteMember(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError('')
+    try {
+      await onInvite(email)
+      setEmail('')
+    } catch (issue) {
+      setError((issue as Error).message)
+    }
+  }
+
+  async function copyInviteLink() {
+    try {
+      await navigator.clipboard.writeText(inviteUrl)
+      setCopied(true)
+      setError('')
+    } catch {
+      setError('Copy was blocked. Select the invite link and copy it manually.')
+    }
+  }
+
+  return <Modal className="workspace-modal-card" title={workspace.name} description="Manage this studio and share it with your team." onClose={onClose}>
+    <div className="workspace-modal-content">
+      {workspaces.length > 1 && <label className="field-label">Switch workspace<select value={workspace.id} onChange={(event) => onSelectWorkspace(event.target.value)}>{workspaces.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
+      <section className="workspace-modal-section">
+        <div className="workspace-section-heading"><div><h3>People in this workspace</h3><p>{members.length} {members.length === 1 ? 'person' : 'people'} can access its screens and content.</p></div><Users size={17} /></div>
+        <div className="workspace-member-list">{members.map((member) => (
+          <div className="workspace-member-row" key={member.userId}>
+            <span className="avatar">{(member.email[0] ?? member.userId[0] ?? '?').toUpperCase()}</span>
+            <span><strong>{member.email || 'Account email unavailable'}</strong><small>{member.role}</small></span>
+          </div>
+        ))}</div>
+      </section>
+
+      <section className="workspace-modal-section">
+        <div className="workspace-section-heading"><div><h3>Invite a teammate</h3><p>Share a secure link. They sign in with the invited email to join.</p></div><Link2 size={17} /></div>
+        {canInvite ? <>
+          <form className="workspace-inline-form" onSubmit={inviteMember}>
+            <label className="field-label">Account email<input type="email" required maxLength={254} placeholder="teammate@example.com" value={email} onChange={(event) => setEmail(event.target.value)} /></label>
+            <button className="button button-dark" disabled={busy}>{busy ? <LoaderCircle className="spin" size={14} /> : <Plus size={14} />} Create invite</button>
+          </form>
+          {inviteUrl && <div className="workspace-invite-link"><label className="field-label">Invite link<input readOnly value={inviteUrl} onFocus={(event) => event.currentTarget.select()} /></label><button className="button button-outline button-small" onClick={copyInviteLink}>{copied ? <Check size={13} /> : <Link2 size={13} />}{copied ? 'Copied' : 'Copy link'}</button></div>}
+          {invites.length > 0 && <div className="workspace-pending-list"><strong>Pending invitations</strong>{invites.map((invite) => <div className="workspace-invite-row" key={invite.id}><span><b>{invite.email}</b><small>Expires {new Date(invite.expiresAt).toLocaleDateString()}</small></span><button className="icon-button row-delete" aria-label={`Revoke invitation for ${invite.email}`} disabled={busy} onClick={() => { void onRevoke(invite) }}><X size={15} /></button></div>)}</div>}
+        </> : <div className="workspace-permission-note">Only workspace owners and admins can invite teammates.</div>}
+      </section>
+
+      <section className="workspace-modal-section">
+        <div className="workspace-section-heading"><div><h3>Create another workspace</h3><p>Keep another location, venue, or team separate.</p></div><Plus size={17} /></div>
+        <form className="workspace-inline-form" onSubmit={createWorkspace}>
+          <label className="field-label">Workspace name<input required minLength={1} maxLength={80} placeholder="e.g. Downtown Studio" value={workspaceName} onChange={(event) => setWorkspaceName(event.target.value)} /></label>
+          <button className="button button-outline" disabled={busy}>{busy ? <LoaderCircle className="spin" size={14} /> : <Plus size={14} />} Create workspace</button>
+        </form>
+      </section>
+      {error && <p className="form-error">{error}</p>}
+      <div className="modal-actions"><button className="button button-quiet" onClick={onClose}>Done</button></div>
+    </div>
+  </Modal>
 }
 
 const templateCards = [
@@ -945,6 +1287,7 @@ function AuthScreen({ client }: { client: SupabaseClient }) {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ tone: 'error' | 'success'; message: string } | null>(null)
+  const inviteToken = new URLSearchParams(window.location.search).get('invite')
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -955,7 +1298,7 @@ function AuthScreen({ client }: { client: SupabaseClient }) {
         const { data, error } = await client.auth.signUp({
           email: email.trim(),
           password,
-          options: { emailRedirectTo: window.location.origin },
+          options: { emailRedirectTo: inviteToken ? `${window.location.origin}/?invite=${encodeURIComponent(inviteToken)}` : window.location.origin },
         })
         if (error) throw error
         if (!data.session) {
@@ -981,8 +1324,8 @@ function AuthScreen({ client }: { client: SupabaseClient }) {
     <div className="auth-main">
       <form className="auth-form" onSubmit={(event) => void submit(event)}>
         <span className="eyebrow">WELCOME TO LUMASCREEN</span>
-        <h1>{mode === 'sign-in' ? 'Good to see you.' : 'Create your account.'}</h1>
-        <p>{mode === 'sign-in' ? 'Sign in to manage your screens and content.' : 'Create an account to start managing your screens.'}</p>
+        <h1>{inviteToken ? mode === 'sign-in' ? 'Join your workspace.' : 'Create an account to join.' : mode === 'sign-in' ? 'Good to see you.' : 'Create your account.'}</h1>
+        <p>{inviteToken ? 'Use the email address this invite was sent to.' : mode === 'sign-in' ? 'Sign in to manage your screens and content.' : 'Create an account to start managing your screens.'}</p>
         <label className="field-label">Email address<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label>
         <label className="field-label">Password<input type="password" autoComplete={mode === 'sign-in' ? 'current-password' : 'new-password'} minLength={mode === 'sign-up' ? 6 : undefined} required value={password} onChange={(event) => setPassword(event.target.value)} /></label>
         {feedback && <p className={`auth-feedback auth-feedback-${feedback.tone}`} role={feedback.tone === 'error' ? 'alert' : 'status'}>{feedback.message}</p>}
@@ -1009,7 +1352,7 @@ function PlayerApp() {
   const [pairError, setPairError] = useState('')
   const [connected, setConnected] = useState(false)
   const [audioEnabled, setAudioEnabled] = useState(false)
-  const [playbackState, setPlaybackState] = useState<'playing' | 'paused'>('playing')
+  const [playbackState, setPlaybackState] = useState<PlaybackState>('playing')
   const [reconnecting, setReconnecting] = useState(false)
   const [pairAttempt, setPairAttempt] = useState(0)
   const audioRef = useRef<HTMLAudioElement | null>(null)
@@ -1017,15 +1360,30 @@ function PlayerApp() {
   const lastPlaybackCommandId = useRef<string | null>(null)
   const playbackSyncInitialized = useRef(false)
   const assetCount = useRef(assets.length)
+  const current = assets[index % Math.max(assets.length, 1)]
+  const currentMediaIdValue = current?.id ?? null
+  const currentMediaIdRef = useRef<string | null>(currentMediaIdValue)
   useEffect(() => {
     assetCount.current = assets.length
   }, [assets.length])
+
+  useEffect(() => {
+    currentMediaIdRef.current = currentMediaIdValue
+    if (cloudConfigured || !connected || !currentMediaIdValue) return
+    const demoData = readDemoData()
+    const device = demoData.devices.find((item) => item.id === activeDeviceId.current)
+    if (!device || device.currentMediaId === currentMediaIdValue) return
+    saveDemoData({
+      ...demoData,
+      devices: demoData.devices.map((item) => item.id === device.id ? { ...item, currentMediaId: currentMediaIdValue } : item),
+    })
+  }, [connected, currentMediaIdValue])
 
   function previous() {
     setIndex((currentIndex) => assetCount.current ? (currentIndex - 1 + assetCount.current) % assetCount.current : 0)
   }
 
-  function syncPlayback(deviceId: string, state: 'playing' | 'paused', command: ScreenDevice['playbackCommand'], commandId: string | null) {
+  function syncPlayback(deviceId: string, state: PlaybackState, command: ScreenDevice['playbackCommand'], commandId: string | null) {
     if (activeDeviceId.current !== deviceId) {
       activeDeviceId.current = deviceId
       lastPlaybackCommandId.current = null
@@ -1101,7 +1459,7 @@ function PlayerApp() {
     }
     async function sync() {
       try {
-        const { data, error } = await supabase!.functions.invoke('device-content', { body: token ? { token } : { code } })
+        const { data, error } = await supabase!.functions.invoke('device-content', { body: token ? { token, current_media_id: currentMediaIdRef.current } : { code } })
         if (error) throw error
         if (!active) return
         if (data.status === 'expired' && !token) {
@@ -1117,7 +1475,7 @@ function PlayerApp() {
         if (data.status === 'paired' && typeof data.device_id === 'string') {
           syncPlayback(
             data.device_id,
-            data.playback_state === 'paused' ? 'paused' : 'playing',
+            data.playback_state === 'black' ? 'black' : data.playback_state === 'paused' ? 'paused' : 'playing',
             data.playback_command,
             typeof data.playback_command_id === 'string' ? data.playback_command_id : null,
           )
@@ -1165,7 +1523,7 @@ function PlayerApp() {
 
   useEffect(() => {
     if (assets.length < 2) return
-    if (playbackState === 'paused') return
+    if (playbackState !== 'playing') return
     const asset = assets[index % assets.length]
     if (asset.type === 'video' || asset.type === 'youtube' || asset.type === 'audio') return
     const timer = window.setTimeout(() => setIndex((current) => (current + 1) % assets.length), Math.max(asset.duration, 5) * 1000)
@@ -1180,14 +1538,13 @@ function PlayerApp() {
     return () => { void wakeLock?.release() }
   }, [])
 
-  const current = assets[index % Math.max(assets.length, 1)]
   function next() { setIndex((currentIndex) => assets.length ? (currentIndex + 1) % assets.length : 0) }
   if (!cloudConfigured) {
-    return <div className="player-shell"><div className="player-top"><span className="player-brand"><span className="brand-mark"><Sparkles size={16} /></span> luma<span>screen</span></span><span className={`player-demo ${connected ? 'player-connected' : ''}`}><i /> {connected ? 'PAIRED · LOCAL DEMO' : 'PAIRING CODE'}</span><div className="player-top-actions"><FullscreenButton /><a className="player-exit" href="/">Open dashboard <ArrowUpRight size={14} /></a></div></div><div className="player-stage">{current ? <PlayerMedia asset={current} onEnded={next} audioEnabled={audioEnabled} playbackState={playbackState} onAudioElement={(element) => { audioRef.current = element }} /> : code ? <PairCodeScreen code={code} localDemo /> : <div className="player-wait"><div className="player-wait-icon"><Monitor size={27} /></div><h1>Screen paired.</h1><p>Choose a playlist for this screen from the dashboard.</p><button className="button button-light" onClick={() => { localStorage.removeItem(DEMO_PAIRING_KEY); setPairAttempt((attempt) => attempt + 1) }}>Get a new pairing code <RefreshCw size={14} /></button></div>}</div><div className="player-footer"><span><span className={`status-dot ${connected ? 'online' : 'offline'}`} /> {connected ? 'Paired in this browser' : 'Local demo · same browser only'}</span><span>{current ? `${String(index + 1).padStart(2, '0')} / ${String(assets.length).padStart(2, '0')}` : connected ? 'Waiting for a published playlist' : 'Enter this code in the dashboard'}</span>{current && playbackState === 'paused' && <span>Playback paused</span>}{current && <button onClick={() => { setAudioEnabled(true); void audioRef.current?.play().catch(() => undefined) }}>Enable audio</button>}</div></div>
+    return <div className={`player-shell ${playbackState === 'black' ? 'player-screen-black' : ''}`}><div className="player-top"><span className="player-brand"><span className="brand-mark"><Sparkles size={16} /></span> luma<span>screen</span></span><span className={`player-demo ${connected ? 'player-connected' : ''}`}><i /> {connected ? 'PAIRED · LOCAL DEMO' : 'PAIRING CODE'}</span><div className="player-top-actions"><FullscreenButton /><a className="player-exit" href="/">Open dashboard <ArrowUpRight size={14} /></a></div></div><div className="player-stage">{current ? <PlayerMedia asset={current} onEnded={next} audioEnabled={audioEnabled} playbackState={playbackState === 'playing' ? 'playing' : 'paused'} onAudioElement={(element) => { audioRef.current = element }} /> : code ? <PairCodeScreen code={code} localDemo /> : <div className="player-wait"><div className="player-wait-icon"><Monitor size={27} /></div><h1>Screen paired.</h1><p>Choose a playlist for this screen from the dashboard.</p><button className="button button-light" onClick={() => { localStorage.removeItem(DEMO_PAIRING_KEY); setPairAttempt((attempt) => attempt + 1) }}>Get a new pairing code <RefreshCw size={14} /></button></div>}</div><div className="player-footer"><span><span className={`status-dot ${connected ? 'online' : 'offline'}`} /> {connected ? 'Paired in this browser' : 'Local demo · same browser only'}</span><span>{current ? `${String(index + 1).padStart(2, '0')} / ${String(assets.length).padStart(2, '0')}` : connected ? 'Waiting for a published playlist' : 'Enter this code in the dashboard'}</span>{current && playbackState === 'paused' && <span>Playback paused</span>}{current && <button onClick={() => { setAudioEnabled(true); void audioRef.current?.play().catch(() => undefined) }}>Enable audio</button>}</div></div>
   }
 
-  return <div className="player-shell"><div className="player-top"><span className="player-brand"><span className="brand-mark"><Sparkles size={16} /></span> luma<span>screen</span></span><span className={`player-demo ${connected ? 'player-connected' : ''}`}><i /> {connected ? 'CONNECTED' : reconnecting ? 'RECONNECTING' : 'PAIRING PLAYER'}</span><div className="player-top-actions"><FullscreenButton /><button className="player-exit" onClick={() => { localStorage.removeItem('luma-player-token'); localStorage.removeItem('luma-last-playlist'); setToken(''); setAssets([]); setCode('') }}>Reset player <RefreshCw size={13} /></button></div></div><div className="player-stage">
-    {current ? <PlayerMedia asset={current} onEnded={next} audioEnabled={audioEnabled} playbackState={playbackState} onAudioElement={(element) => { audioRef.current = element }} /> : code ? <PairCodeScreen code={code} /> : <div className="player-wait"><div className="player-wait-icon"><LoaderCircle className="spin" size={26} /></div><h1>{pairError ? 'We hit a small snag.' : 'Your screen is ready.'}</h1><p>{pairError || 'Your screen is paired. Choose a playlist in your dashboard to start playing.'}</p>{pairError && <button className="button button-light" onClick={() => { setPairError(''); setCode(''); setReconnecting(false); setPairAttempt((attempt) => attempt + 1) }}>Try again <RefreshCw size={14} /></button>}</div>}
+  return <div className={`player-shell ${playbackState === 'black' ? 'player-screen-black' : ''}`}><div className="player-top"><span className="player-brand"><span className="brand-mark"><Sparkles size={16} /></span> luma<span>screen</span></span><span className={`player-demo ${connected ? 'player-connected' : ''}`}><i /> {connected ? 'CONNECTED' : reconnecting ? 'RECONNECTING' : 'PAIRING PLAYER'}</span><div className="player-top-actions"><FullscreenButton /><button className="player-exit" onClick={() => { localStorage.removeItem('luma-player-token'); localStorage.removeItem('luma-last-playlist'); setToken(''); setAssets([]); setCode('') }}>Reset player <RefreshCw size={13} /></button></div></div><div className="player-stage">
+    {current ? <PlayerMedia asset={current} onEnded={next} audioEnabled={audioEnabled} playbackState={playbackState === 'playing' ? 'playing' : 'paused'} onAudioElement={(element) => { audioRef.current = element }} /> : code ? <PairCodeScreen code={code} /> : <div className="player-wait"><div className="player-wait-icon"><LoaderCircle className="spin" size={26} /></div><h1>{pairError ? 'We hit a small snag.' : 'Your screen is ready.'}</h1><p>{pairError || 'Your screen is paired. Choose a playlist in your dashboard to start playing.'}</p>{pairError && <button className="button button-light" onClick={() => { setPairError(''); setCode(''); setReconnecting(false); setPairAttempt((attempt) => attempt + 1) }}>Try again <RefreshCw size={14} /></button>}</div>}
   </div><div className="player-footer"><span><span className={`status-dot ${connected ? 'online' : 'offline'}`} /> {connected ? 'Connected to your workspace' : reconnecting ? 'Playing the last synced playlist' : 'Waiting for your playlist'}</span><span>{current ? `${String(index + 1).padStart(2, '0')} / ${String(assets.length).padStart(2, '0')}` : 'Pair once, publish from anywhere'}</span>{current && playbackState === 'paused' && <span>Playback paused</span>}{current && <button onClick={() => { setAudioEnabled(true); void audioRef.current?.play().catch(() => undefined) }}>Enable audio</button>}</div></div>
 }
 
@@ -1258,13 +1615,13 @@ function FullscreenButton() {
   </span>
 }
 
-function Modal({ title, description, onClose, children }: { title: string; description: string; onClose: () => void; children: React.ReactNode }) {
+function Modal({ title, description, onClose, children, className = '' }: { title: string; description: string; onClose: () => void; children: React.ReactNode; className?: string }) {
   useEffect(() => {
     function onKey(event: KeyboardEvent) { if (event.key === 'Escape') onClose() }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-heading"><div className="modal-heading"><div><span className="eyebrow">LUMASCREEN STUDIO</span><h2 id="modal-heading">{title}</h2><p>{description}</p></div><button className="icon-button modal-close" aria-label="Close" onClick={onClose}><X size={19} /></button></div>{children}</section></div>
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className={`modal-card ${className}`} role="dialog" aria-modal="true" aria-labelledby="modal-heading"><div className="modal-heading"><div><span className="eyebrow">LUMASCREEN STUDIO</span><h2 id="modal-heading">{title}</h2><p>{description}</p></div><button className="icon-button modal-close" aria-label="Close" onClick={onClose}><X size={19} /></button></div>{children}</section></div>
 }
 
 function EmptyInline({ icon, title, text, action, onClick }: { icon: React.ReactNode; title: string; text: string; action: string; onClick: () => void }) {

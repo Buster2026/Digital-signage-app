@@ -36,8 +36,12 @@ Deno.serve(async (request) => {
   const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : ''
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : ''
   const location = typeof body.location === 'string' ? body.location.trim().slice(0, 80) || 'Unassigned' : 'Unassigned'
+  const workspaceId = typeof body.workspace_id === 'string' ? body.workspace_id : ''
   if (!/^[A-HJ-NP-Z2-9]{8}$/.test(code)) return jsonResponse({ error: 'Enter the eight-character code shown on the player.' }, 400)
   if (!name) return jsonResponse({ error: 'Give this screen a name.' }, 400)
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(workspaceId)) {
+    return jsonResponse({ error: 'Choose a valid workspace before pairing a screen.' }, 400)
+  }
 
   const userClient = createClient(url, anonKey, {
     global: { headers: { Authorization: authorization } },
@@ -46,6 +50,7 @@ Deno.serve(async (request) => {
   const { data, error } = await userClient.rpc('approve_device', {
     p_code: code,
     p_name: name,
+    p_workspace_id: workspaceId,
     p_location: location,
   })
 

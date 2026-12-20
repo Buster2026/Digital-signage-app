@@ -37,8 +37,8 @@ Deno.serve(async (request) => {
 
   const admin = createClient(url, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } })
   const deviceQuery = token
-    ? admin.from('devices').select('id,status,playlist_id,player_token,pairing_expires_at,playback_state,playback_command,playback_command_id').eq('player_token', token).eq('status', 'paired')
-    : admin.from('devices').select('id,status,playlist_id,player_token,pairing_expires_at,playback_state,playback_command,playback_command_id').eq('pairing_code', code)
+    ? admin.from('devices').select('id,status,playlist_id,current_media_id,player_token,pairing_expires_at,playback_state,playback_command,playback_command_id').eq('player_token', token).eq('status', 'paired')
+    : admin.from('devices').select('id,status,playlist_id,current_media_id,player_token,pairing_expires_at,playback_state,playback_command,playback_command_id').eq('pairing_code', code)
   const { data: device, error: deviceError } = await deviceQuery.maybeSingle()
   if (deviceError) {
     console.error('Could not read player pairing state:', deviceError.message)
@@ -52,15 +52,8 @@ Deno.serve(async (request) => {
   if (device.status === 'pending') return jsonResponse({ status: 'pending' })
   if (!device.player_token) return jsonResponse({ status: 'invalid' }, 401)
 
-  const { error: heartbeatError } = await admin.from('devices')
-    .update({ last_seen_at: new Date().toISOString() })
-    .eq('id', device.id)
-  if (heartbeatError) {
-    console.error('Could not update player heartbeat:', heartbeatError.message)
-    return jsonResponse({ error: 'Could not update player heartbeat.' }, 500)
-  }
-
   let items: Record<string, unknown>[] = []
+  let mediaIds: string[] = []
   if (device.playlist_id) {
     const { data: playlistItems, error: itemsError } = await admin.from('playlist_items')
       .select('media_id,position')
@@ -71,7 +64,7 @@ Deno.serve(async (request) => {
       return jsonResponse({ error: 'Could not load the published playlist.' }, 500)
     }
 
-    const mediaIds = (playlistItems ?? []).map((item) => item.media_id)
+    mediaIds = (playlistItems ?? []).map((item) => item.media_id)
     if (mediaIds.length) {
       const { data: media, error: mediaError } = await admin.from('media_assets')
         .select('id,title,type,source_url,duration_seconds')
@@ -95,6 +88,18 @@ Deno.serve(async (request) => {
     }
   }
 
+  const requestedMediaId = body.current_media_id
+  const currentMediaId = Object.hasOwn(body, 'current_media_id')
+    ? typeof requestedMediaId === 'string' && mediaIds.includes(requestedMediaId) ? requestedMediaId : null
+    : device.current_media_id
+  const { error: heartbeatError } = await admin.from('devices')
+    .update({ last_seen_at: new Date().toISOString(), current_media_id: currentMediaId })
+    .eq('id', device.id)
+  if (heartbeatError) {
+    console.error('Could not update player heartbeat:', heartbeatError.message)
+    return jsonResponse({ error: 'Could not update player heartbeat.' }, 500)
+  }
+
   return jsonResponse({
     status: 'paired',
     device_id: device.id,
@@ -102,6 +107,7 @@ Deno.serve(async (request) => {
     playback_state: device.playback_state,
     playback_command: device.playback_command,
     playback_command_id: device.playback_command_id,
+    current_media_id: currentMediaId,
     items,
   })
 })
